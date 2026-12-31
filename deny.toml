@@ -11,6 +11,9 @@ exclude-dev = true
 version = 2
 yanked = "warn"
 unmaintained = "workspace"
+ignore = [
+    { id = "RUSTSEC-2026-0543", reason = "chrono has no safe upgrade and is required for PostgreSQL timestamp handling" },
+]
 
 [licenses]
 # Allow standard permissive and weak-copyleft licences.
