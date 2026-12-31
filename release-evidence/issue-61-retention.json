@@ -1,0 +1,93 @@
+{
+  "schema_version": 1,
+  "issue": 61,
+  "status": "locally_verified_hosted_checks_pending",
+  "affected_releases": {
+    "first": "0.43.0",
+    "last": "0.54.0",
+    "layout": "id_range",
+    "introducing_commit": "eaf49da3"
+  },
+  "root_cause": "The DELETE joined partition rows using ctid alone. Equal ctids in different relations allowed deletion outside the locked candidate batch.",
+  "fix": "Delete by the locked candidate IDs, which are the table primary key, and also match the requested outbox. Returned counts and highest IDs come from DELETE RETURNING.",
+  "regression": {
+    "before_fix": "Disposable PostgreSQL 18 reproduced equal ctid values in three relations. The installed-extension regression failed with 3 rows deleted for batch_size=1.",
+    "after_fix_survivors": [
+      2,
+      10001,
+      1000000001,
+      2000000001
+    ],
+    "assertions": [
+      "Only the eligible locked ID was deleted for batch_size=1.",
+      "Rows above the safe checkpoint, in another outbox, or exactly on the retention cutoff survived.",
+      "Dry run left rows and cleanup state unchanged.",
+      "An active lease blocked deletion; an expired lease allowed it.",
+      "The legacy outbox_truncate_delivered wrapper deleted only its eligible row."
+    ]
+  },
+  "local_checks": {
+    "postgresql": "18.7",
+    "extension_pg_tests": {
+      "command": "RUST_TEST_THREADS=1 cargo pgrx test pg18 --package pg-tide-ext --pgdata /private/tmp/pg-tide-issue61-pgrx-test",
+      "passed": 52,
+      "failed": 0,
+      "ignored": 0
+    },
+    "installed_extension_cleanroom": {
+      "command": "just test-extension-clean",
+      "postgresql": "18.7 (Debian)",
+      "rust": "1.97.1",
+      "cargo_pgrx": "0.18.0",
+      "passed": 52,
+      "failed": 0,
+      "ignored": 0,
+      "skipped": 0,
+      "result_artifact": "target/extension-cleanroom/result.json"
+    },
+    "relay_unit_tests": {
+      "command": "just test-unit",
+      "passed": 15,
+      "failed": 0,
+      "ignored": 0
+    },
+    "relay_integration_tests": {
+      "command": "just test-integration",
+      "passed": 187,
+      "failed": 0,
+      "ignored": 7,
+      "ignored_reason": "Existing broker/service-dependent tests require external services; the extension cleanroom reported zero ignored and zero skipped tests."
+    },
+    "migration_check": "All upgrade paths from 0.1.0 through 0.54.0 passed scripts/check_upgrade_completeness.sh.",
+    "documentation_check": "scripts/check_documentation.py passed all 5 tested examples.",
+    "required_test_inventory": "Valid; 49 entries. extension-cleanroom remains blocking and targets pg-tide-ext/src/outbox.rs."
+  },
+  "performance_sample": {
+    "environment": "Disposable PostgreSQL 18.7 on Apple Silicon",
+    "layout": "10 ID-range partitions with 100000 populated rows",
+    "batch_size": 10000,
+    "deleted_rows": 10000,
+    "client_elapsed_ms": 26.003,
+    "throughput_rows_per_second": 384570,
+    "wal_bytes": 1131768,
+    "wal_bytes_per_deleted_row": 113.2,
+    "plan": "EXPLAIN ANALYZE executed inside ROLLBACK showed the candidate limit reading through partition-local primary-key indexes; DELETE used partition-local primary-key index scans, a 597 KiB candidate array, and no hash join over a full parent scan.",
+    "budget_reference": "Below the v1 absolute cleanup.sweep_p95_ms maximum of 30000 ms and postgres.wal_bytes_per_cleaned_message maximum of 1048576 bytes. This is one sample, not a p95 or baseline comparison."
+  },
+  "concurrent_workers_sample": {
+    "environment": "Same disposable PostgreSQL 18.7 database",
+    "operation": "Two concurrent outbox_sweep('perf', 10000, false) calls",
+    "worker_affected_rows": [
+      10000,
+      10000
+    ],
+    "survivors_after": 50000,
+    "result": "Both workers completed successfully; the session advisory maintenance fence serialized sweeps and each reported one bounded batch. This was a bounded local sample, not a sustained soak."
+  },
+  "hosted_actions": "Not awaited per requester; the PR check link is provided for asynchronous follow-up.",
+  "limitations": [
+    "No sustained concurrent publisher, consumer, or multi-worker retention soak was run.",
+    "No property-based test was added; deterministic exact-ID PostgreSQL 18 regressions cover the reported cross-partition failure.",
+    "Merge and issue closure remain pending independent review and hosted blocking CI."
+  ]
+}

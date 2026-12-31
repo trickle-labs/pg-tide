@@ -51,6 +51,11 @@ deterministic ID order with `FOR UPDATE SKIP LOCKED`. Dry-run examines at most
 `batch_size + 1` candidates and reports `has_more`; it never performs an
 unbounded count.
 
+Candidate identity is the message primary key `id`, which is unique across the
+heap and supported ID-range layouts. The DELETE is restricted to the requested
+outbox and to the locked candidate IDs. Delete counts and highest IDs are
+derived from the rows returned by the delete itself.
+
 The result reports the outbox, retention cutoff, safe offset, participants and
 blockers, eligible rows, affected rows, `has_more`, highest deleted ID,
 duration, and partition action. A successful delete or partition action updates

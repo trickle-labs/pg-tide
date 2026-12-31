@@ -7,6 +7,7 @@ For future plans and upcoming features, see [ROADMAP.md](ROADMAP.md).
 ## Table of Contents
 
 <!-- TOC start -->
+- [Unreleased](#unreleased)
 - [0.54.0 — Lifecycle and Release Integration](#0540--lifecycle-and-release-integration)
 - [0.53.0 — Performance, Capacity, and Long-Run Stability](#0530--performance-capacity-and-long-run-stability)
 - [0.51.0 — Upgrade, Rollback, and Recovery Integrity](#0510--upgrade-rollback-and-recovery-integrity)
@@ -60,6 +61,15 @@ For future plans and upcoming features, see [ROADMAP.md](ROADMAP.md).
 - [0.2.0 — Post-0.1.0 Hardening & Observability](#020--post-010-hardening--observability)
 - [0.1.0 — Initial Release](#010--initial-release)
 <!-- TOC end -->
+
+---
+
+## Unreleased
+
+- Fixed partitioned outbox retention to delete only the exact locked rows by
+  matching both `tableoid` and `ctid`. ID-range deployments on v0.43.0 through
+  v0.54.0 should pause mutating retention sweeps until they install a package
+  containing this fix; see [maintenance guidance](docs/src/operations/maintenance.md#partitioned-retention-correction).
 
 ---
 

@@ -178,7 +178,7 @@ test-integration:
 
 # Run pgrx extension tests (requires PostgreSQL 18)
 test-pgrx:
-    cargo pgrx test pg18 --package {{PG_TIDE_EXT}}
+    RUST_TEST_THREADS=1 cargo pgrx test pg18 --package {{PG_TIDE_EXT}}
 
 # Authoritative PostgreSQL 18/pgrx clean-room suite (requires Docker).
 test-extension-clean:

@@ -749,7 +749,7 @@ fn sweep_one_locked(name: &str, batch_size: i32, dry_run: bool) -> Result<Value,
         let deleted = Spi::connect(|client| {
             let query = format!(
                 "WITH candidates AS (
-                     SELECT ctid
+                     SELECT id
                        FROM tide.tide_outbox_messages
                       WHERE outbox_name = $1
                         AND created_at < {cutoff}
@@ -759,8 +759,8 @@ fn sweep_one_locked(name: &str, batch_size: i32, dry_run: bool) -> Result<Value,
                       FOR UPDATE SKIP LOCKED
                  ), deleted AS (
                      DELETE FROM tide.tide_outbox_messages m
-                      USING candidates c
-                      WHERE m.ctid = c.ctid
+                      WHERE m.outbox_name = $1
+                        AND m.id = ANY(ARRAY(SELECT id FROM candidates))
                       RETURNING m.id
                  )
                  SELECT COUNT(*)::bigint, MAX(id) FROM deleted"
@@ -1040,6 +1040,47 @@ fn consumer_heartbeat_impl(group: &str, consumer: &str) -> Result<(), PgTideErro
 mod tests {
     use pgrx::prelude::*;
 
+    fn partition_outbox_for_retention_test() {
+        Spi::run(
+            "ALTER TABLE tide.tide_outbox_messages
+             RENAME TO tide_outbox_messages_retention_heap",
+        )
+        .unwrap();
+        Spi::run(
+            "CREATE TABLE tide.tide_outbox_messages (
+                 id bigint NOT NULL,
+                 outbox_name text NOT NULL REFERENCES tide.tide_outbox_config(outbox_name)
+                     ON DELETE CASCADE,
+                 payload jsonb,
+                 headers jsonb,
+                 created_at timestamptz NOT NULL DEFAULT now(),
+                 consumed_at timestamptz,
+                 consumer_group text,
+                 PRIMARY KEY (id)
+             ) PARTITION BY RANGE (id)",
+        )
+        .unwrap();
+        Spi::run(
+            "CREATE TABLE tide.tide_outbox_messages_retention_low
+                 PARTITION OF tide.tide_outbox_messages FOR VALUES FROM (0) TO (10000)",
+        )
+        .unwrap();
+        Spi::run(
+            "CREATE TABLE tide.tide_outbox_messages_retention_middle
+                 PARTITION OF tide.tide_outbox_messages FOR VALUES FROM (10000) TO (20000)",
+        )
+        .unwrap();
+        Spi::run(
+            "CREATE TABLE tide.tide_outbox_messages_retention_default
+                 PARTITION OF tide.tide_outbox_messages DEFAULT",
+        )
+        .unwrap();
+        Spi::run(
+            "UPDATE tide.outbox_storage_config SET storage_layout = 'id_range' WHERE singleton",
+        )
+        .unwrap();
+    }
+
     // ── outbox_create / outbox_drop ────────────────────────────────────────
 
     #[pg_test]
@@ -1136,6 +1177,191 @@ mod tests {
         let v = &status.0;
         assert_eq!(v["outbox_name"], "status-outbox");
         assert_eq!(v["pending_messages"], 0);
+    }
+
+    #[pg_test]
+    fn retention_sweep_preserves_candidate_identity_across_partitions() {
+        crate::outbox::outbox_create("retention-orders", 24, 10_000, "none");
+        crate::outbox::outbox_create("retention-payments", 24, 10_000, "none");
+        crate::outbox::outbox_create("retention-boundary", 24, 10_000, "none");
+        partition_outbox_for_retention_test();
+        Spi::run(
+            "INSERT INTO tide.tide_outbox_messages
+                (id, outbox_name, payload, created_at, consumed_at)
+             OVERRIDING SYSTEM VALUE VALUES
+                (1, 'retention-orders', '{}'::jsonb, now() - interval '2 days', NULL),
+                (2, 'retention-orders', '{}'::jsonb, now(), NULL),
+                (10001, 'retention-orders', '{}'::jsonb, now() - interval '2 days', now()),
+                (1000000001, 'retention-payments', '{}'::jsonb, now() - interval '2 days', NULL),
+                (2000000001, 'retention-boundary', '{}'::jsonb, now() - interval '24 hours', NULL)",
+        )
+        .unwrap();
+
+        let reused_ctid: bool = Spi::get_one(
+            "SELECT COUNT(DISTINCT tableoid) = 3 AND COUNT(DISTINCT ctid) = 1
+               FROM tide.tide_outbox_messages
+              WHERE id IN (1, 10001, 1000000001)",
+        )
+        .unwrap()
+        .unwrap_or(false);
+        assert!(
+            reused_ctid,
+            "fixture must reuse ctid across three relations"
+        );
+
+        Spi::run(
+            "INSERT INTO tide.relay_outbox_config (name, enabled, config) VALUES
+                ('retention-disabled', false,
+                 '{\"source_type\":\"outbox\",\"source\":{\"outbox\":\"retention-orders\"}}'),
+                ('retention-fast', true,
+                 '{\"source_type\":\"outbox\",\"source\":{\"outbox\":\"retention-orders\"}}')",
+        )
+        .unwrap();
+        Spi::run(
+            "INSERT INTO tide.relay_consumer_offsets
+                (relay_group_id, pipeline_id, outbox_name, last_change_id, worker_id)
+             VALUES ('retention-test', 'retention-disabled', 'retention-orders', 1, 'worker'),
+                    ('retention-test', 'retention-fast', 'retention-orders', 100, 'worker')",
+        )
+        .unwrap();
+
+        let result = crate::outbox::outbox_sweep(Some("retention-orders"), 1, false).0;
+        let outbox = &result["outboxes"][0];
+        assert_eq!(outbox["affected_rows"].as_i64(), Some(1));
+        assert_eq!(outbox["eligible_in_batch"].as_i64(), Some(1));
+        assert_eq!(outbox["has_more"].as_bool(), Some(false));
+        assert_eq!(outbox["highest_deleted_id"].as_i64(), Some(1));
+        assert_eq!(outbox["safe_offset"].as_i64(), Some(1));
+        assert_eq!(outbox["participants"].as_array().map(Vec::len), Some(2));
+
+        let survivors = Spi::get_one::<pgrx::JsonB>(
+            "SELECT jsonb_agg(id ORDER BY id) FROM tide.tide_outbox_messages",
+        )
+        .unwrap()
+        .unwrap()
+        .0;
+        assert_eq!(
+            survivors,
+            serde_json::json!([2, 10001, 1000000001, 2000000001])
+        );
+
+        let boundary = crate::outbox::outbox_sweep(Some("retention-boundary"), 1, true).0;
+        assert_eq!(
+            boundary["outboxes"][0]["eligible_in_batch"].as_i64(),
+            Some(0)
+        );
+        assert_eq!(boundary["outboxes"][0]["affected_rows"].as_i64(), Some(0));
+
+        Spi::run(
+            "CREATE TABLE tide.tide_outbox_messages_retention_high
+                 PARTITION OF tide.tide_outbox_messages FOR VALUES FROM (30000) TO (40000)",
+        )
+        .unwrap();
+        Spi::run("UPDATE tide.tide_outbox_messages SET created_at = now() WHERE id = 10001")
+            .unwrap();
+        Spi::run(
+            "INSERT INTO tide.tide_outbox_messages
+                (id, outbox_name, payload, created_at)
+             OVERRIDING SYSTEM VALUE
+             VALUES (30001, 'retention-orders', '{}'::jsonb, now() - interval '2 days')",
+        )
+        .unwrap();
+        Spi::run(
+            "UPDATE tide.relay_consumer_offsets SET last_change_id = 30001
+              WHERE outbox_name = 'retention-orders'",
+        )
+        .unwrap();
+        assert_eq!(
+            crate::outbox::outbox_truncate_delivered(Some("retention-orders")),
+            1
+        );
+        let survivors = Spi::get_one::<pgrx::JsonB>(
+            "SELECT jsonb_agg(id ORDER BY id) FROM tide.tide_outbox_messages",
+        )
+        .unwrap()
+        .unwrap()
+        .0;
+        assert_eq!(
+            survivors,
+            serde_json::json!([2, 10001, 1000000001, 2000000001])
+        );
+    }
+
+    #[pg_test]
+    fn retention_dry_run_and_lease_safety() {
+        crate::outbox::outbox_create("retention-lease", 24, 10_000, "none");
+        crate::outbox::outbox_publish(
+            "retention-lease",
+            pgrx::JsonB(serde_json::json!({"event": "done"})),
+            pgrx::JsonB(serde_json::json!({})),
+        );
+        let id: i64 = Spi::get_one(
+            "SELECT id FROM tide.tide_outbox_messages WHERE outbox_name = 'retention-lease'",
+        )
+        .unwrap()
+        .unwrap();
+        Spi::run(
+            "UPDATE tide.tide_outbox_messages SET created_at = now() - interval '2 days'
+              WHERE outbox_name = 'retention-lease'",
+        )
+        .unwrap();
+
+        let dry_run = crate::outbox::outbox_sweep(Some("retention-lease"), 1, true).0;
+        assert_eq!(
+            dry_run["outboxes"][0]["eligible_in_batch"].as_i64(),
+            Some(1)
+        );
+        assert_eq!(dry_run["outboxes"][0]["affected_rows"].as_i64(), Some(0));
+        let cleanup_state_written: bool = Spi::get_one(
+            "SELECT last_success_at IS NOT NULL
+               FROM tide.outbox_cleanup_state WHERE outbox_name = 'retention-lease'",
+        )
+        .unwrap()
+        .unwrap_or(true);
+        assert!(!cleanup_state_written);
+
+        crate::outbox::create_consumer_group(
+            "retention-group",
+            "retention-lease",
+            "earliest",
+            false,
+        );
+        crate::outbox::commit_offset("retention-group", "retention-worker", id);
+        Spi::run_with_args(
+            "INSERT INTO tide.tide_consumer_leases
+                (group_name, consumer_id, lease_start, lease_end, expires_at)
+             VALUES ('retention-group', 'retention-worker', $1, $1, now() + interval '1 hour')",
+            &[id.into()],
+        )
+        .unwrap();
+
+        let active_lease = crate::outbox::outbox_sweep(Some("retention-lease"), 1, false).0;
+        assert_eq!(
+            active_lease["outboxes"][0]["affected_rows"].as_i64(),
+            Some(0)
+        );
+        assert_eq!(
+            active_lease["outboxes"][0]["blockers"][0]["type"],
+            "active_lease"
+        );
+
+        Spi::run(
+            "UPDATE tide.tide_consumer_leases SET expires_at = now() - interval '1 second'
+              WHERE group_name = 'retention-group' AND consumer_id = 'retention-worker'",
+        )
+        .unwrap();
+        let expired_lease = crate::outbox::outbox_sweep(Some("retention-lease"), 1, false).0;
+        assert_eq!(
+            expired_lease["outboxes"][0]["affected_rows"].as_i64(),
+            Some(1)
+        );
+        let repeated = crate::outbox::outbox_sweep(Some("retention-lease"), 1, false).0;
+        assert_eq!(repeated["outboxes"][0]["affected_rows"].as_i64(), Some(0));
+
+        assert!(crate::outbox::outbox_sweep_impl(None, 0, true).is_err());
+        assert!(crate::outbox::outbox_sweep_impl(None, 10_001, true).is_err());
+        let maximum = crate::outbox::outbox_sweep(Some("retention-lease"), 10_000, true).0;
+        assert_eq!(maximum["batch_size"].as_i64(), Some(10_000));
     }
 
     #[pg_test]
