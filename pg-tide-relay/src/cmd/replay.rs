@@ -158,7 +158,8 @@ async fn run_dlq_resolve(
     let updated = client
         .execute(
             "UPDATE tide.relay_dlq
-             SET resolved = true, resolved_at = now(), resolved_by = current_user
+             SET resolved = true, resolved_at = now(), resolved_by = current_user,
+                 retry_requested_at = NULL
              WHERE pipeline_name = $1 AND dedup_key = $2 AND resolved = false",
             &[&pipeline, &dedup_key],
         )
@@ -184,50 +185,24 @@ async fn run_dlq_requeue(
     pipeline: &str,
     dedup_key: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let (mut client, conn) = pg_tls::connect(url).await?;
+    let (client, conn) = pg_tls::connect(url).await?;
     tokio::spawn(async move {
         let _ = conn.await;
     });
 
-    let transaction = client.transaction().await?;
-    let updated = transaction
+    let updated = client
         .execute(
             "UPDATE tide.relay_dlq
-             SET resolved = true, resolved_at = now(), resolved_by = current_user || ' (requeue)',
-                 attempt_count = 0
-             WHERE pipeline_name = $1 AND dedup_key = $2 AND resolved = false",
-            &[&pipeline, &dedup_key],
-        )
-        .await?;
-
-    if updated == 0 {
-        eprintln!(
-            "warning: no active DLQ entry found for pipeline='{}' dedup_key='{}'",
-            pipeline, dedup_key
-        );
-        transaction.rollback().await?;
-        return Ok(());
-    }
-
-    // Re-insert as a fresh pending entry.
-    transaction
-        .execute(
-            "INSERT INTO tide.relay_dlq (pipeline_name, dedup_key, payload, attempt_count, resolved)
-             SELECT pipeline_name, dedup_key, payload, 0, false
-             FROM tide.relay_dlq
+             SET retry_requested_at = clock_timestamp()
              WHERE pipeline_name = $1 AND dedup_key = $2
-               AND resolved = true
-             ORDER BY id DESC
-             LIMIT 1",
+               AND NOT resolved AND retry_requested_at IS NULL AND retry_envelope IS NOT NULL",
             &[&pipeline, &dedup_key],
         )
         .await?;
-    transaction.commit().await?;
-
-    println!(
-        "DLQ entry requeued: pipeline='{}' dedup_key='{}'",
-        pipeline, dedup_key
-    );
+    if updated == 0 {
+        return Err("no eligible envelope, entry resolved or retry already requested".into());
+    }
+    println!("DLQ retry requested for pipeline='{pipeline}' dedup_key='{dedup_key}'");
     Ok(())
 }
 

@@ -1143,6 +1143,7 @@ async fn worker_inner(
         .unwrap_or(60_000);
     let mut poll_backoff_ms = poll_interval_ms;
     let mut last_runtime_heartbeat = Instant::now();
+    let mut next_retry_scan = Instant::now();
 
     loop {
         if runtime.status_enabled && last_runtime_heartbeat.elapsed() >= Duration::from_secs(30) {
@@ -1162,6 +1163,13 @@ async fn worker_inner(
         if *stop_rx.borrow() {
             crate::test_failpoint!("during_shutdown", &pipeline.name)?;
             break;
+        }
+
+        if !dry_run && !is_replay && Instant::now() >= next_retry_scan {
+            next_retry_scan = Instant::now() + Duration::from_secs(1);
+            if let Err(error) = deliver_requested_retry(&db, &pipeline, sink.as_mut()).await {
+                tracing::warn!(pipeline = %pipeline.name, code = %error.public_code(), "DLQ retry failed");
+            }
         }
 
         let (batch, checkpoint) = {
@@ -1637,6 +1645,7 @@ async fn worker_inner(
                 match route_to_dlq(
                     &db,
                     &entries,
+                    &batch,
                     &pipeline.name,
                     &direction_label,
                     &tenant_label,
@@ -1756,12 +1765,13 @@ enum DlqOutcome {
 async fn route_to_dlq(
     db: &Arc<Client>,
     entries: &[DlqEntry],
+    messages: &[crate::envelope::RelayMessage],
     pipeline_name: &str,
     direction_label: &str,
     tenant_label: &str,
     metrics: &Arc<RelayMetrics>,
 ) -> DlqOutcome {
-    match crate::dlq::insert_batch(db, entries).await {
+    match crate::dlq::insert_with_envelopes(db, entries, messages).await {
         Ok(()) => {
             metrics
                 .dlq_entries_written
@@ -2065,6 +2075,53 @@ async fn publish_with_circuit_breaker(
             PublishOutcome::Failure(e)
         }
     }
+}
+
+/// Only the pipeline owner processes operator requests. A crash between sink
+/// acceptance and the conditional update may repeat the same stable identity.
+async fn deliver_requested_retry(
+    db: &Client,
+    pipeline: &PipelineConfig,
+    sink: &mut dyn crate::sink::Sink,
+) -> Result<(), RelayError> {
+    let sink_name = sink.name().to_owned();
+    let Some(row) = db
+        .query_opt(
+            "SELECT id, retry_requested_at, retry_envelope, dedup_key
+               FROM tide.relay_dlq
+              WHERE pipeline_name = $1 AND sink_name = $2 AND NOT resolved
+                AND retry_requested_at IS NOT NULL AND retry_envelope IS NOT NULL
+              ORDER BY retry_requested_at, id LIMIT 1",
+            &[&pipeline.name, &sink_name],
+        )
+        .await?
+    else {
+        return Ok(());
+    };
+    let id: i64 = row.try_get(0)?;
+    let requested: chrono::DateTime<chrono::Utc> = row.try_get(1)?;
+    let envelope: serde_json::Value = row.try_get(2)?;
+    let msg: crate::envelope::RelayMessage = serde_json::from_value(envelope)?;
+    let key: String = row.try_get(3)?;
+    if msg.dedup_key != key {
+        return Err(RelayError::other("DLQ identity mismatch"));
+    }
+    let batch = std::slice::from_ref(&msg);
+    let result = match validate_publish_limits(pipeline, batch) {
+        Ok(()) => sink.publish(batch).await,
+        Err(error) => Err(error),
+    };
+    db.execute(
+        "UPDATE tide.relay_dlq SET retry_requested_at = NULL, retried_at = now(),
+            attempt_count = attempt_count + 1, resolved = $3,
+            resolved_at = CASE WHEN $3 THEN now() ELSE NULL END,
+            resolved_by = CASE WHEN $3 THEN 'relay-redelivery' ELSE NULL END,
+            last_failed_at = CASE WHEN $3 THEN last_failed_at ELSE now() END
+          WHERE id = $1 AND retry_requested_at = $2 AND NOT resolved",
+        &[&id, &requested, &result.is_ok()],
+    )
+    .await?;
+    result
 }
 
 fn validate_publish_limits(

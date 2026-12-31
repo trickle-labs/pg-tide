@@ -1,6 +1,6 @@
 # Version compatibility
 
-The v0.54.0 lifecycle policy is the machine-readable source of truth:
+The v0.54.1 lifecycle policy is the machine-readable source of truth:
 [`lifecycle-compatibility-v1.json`](../../../schemas/lifecycle-compatibility-v1.json).
 The checker compares this matrix with packaged migrations, required tests,
 release controls, examples, evidence, and this page.
@@ -10,6 +10,7 @@ release controls, examples, evidence, and this page.
 <!-- BEGIN LIFECYCLE MATRIX -->
 | Extension | Relay | Status | Required test |
 |---|---|---|---|
+| 0.54.1 | 0.54.1 | supported | `lifecycle-compatibility-pr` |
 | 0.51.0 | 0.51.0 | supported | `lifecycle-adjacent-pr` |
 | 0.51.0 | 0.52.0 | supported | `lifecycle-compatibility-pr` |
 | 0.52.0 | 0.52.0 | supported | `lifecycle-compatibility-pr` |
@@ -41,3 +42,12 @@ deduplication are required.
 
 Do not edit PostgreSQL system catalogs or `tide` tables to repair a lifecycle
 transition. Follow the migration policy and retain the recorded evidence.
+
+### Patch upgrade from 0.54.0
+
+Back up the database and stop the relay. Install the matching 0.54.1 packages,
+then run `ALTER EXTENSION pg_tide UPDATE TO '0.54.1';` before starting the
+0.54.1 relay. Confirm the installed version and verify the conversion and DLQ
+regressions in a disposable environment. On error before commit, retry after
+correcting the cause. After commit restore the pre-upgrade database and
+matching binaries together. The new relay requires the patch schema.
