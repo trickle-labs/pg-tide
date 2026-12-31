@@ -1028,6 +1028,8 @@ jobs:
             --no-owner --no-privileges \
             | grep -v '^--' \
             | grep -v '^$' \
+            | grep -v '^\\restrict ' \
+            | grep -v '^\\unrestrict ' \
             | sort > /tmp/fresh_schema.sql
 
       - name: Create upgrade schema (base install + apply all migrations)
@@ -1052,6 +1054,8 @@ jobs:
             --no-owner --no-privileges \
             | grep -v '^--' \
             | grep -v '^$' \
+            | grep -v '^\\restrict ' \
+            | grep -v '^\\unrestrict ' \
             | sort > /tmp/upgrade_schema.sql
 
       - name: Compare fresh and upgrade schema dumps
