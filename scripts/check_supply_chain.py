@@ -41,7 +41,8 @@ def profiles() -> list[tuple[str, str, list[str]]]:
     return result
 
 
-def validate_exceptions() -> None:
+def validate_exceptions(today: dt.date | None = None) -> None:
+    today = today or dt.date.today()
     data = tomllib.loads(EXCEPTIONS.read_text(encoding="utf-8"))
     failures = []
     for item in data.get("exception", []):
@@ -51,10 +52,13 @@ def validate_exceptions() -> None:
         if item.get("production_reachable", True):
             failures.append(f"{item.get('advisory', '<unknown>')}: production_reachable must be false")
         try:
-            if dt.date.fromisoformat(item["expires"]) < dt.date.today():
+            expiry = dt.date.fromisoformat(item["expires"])
+            if expiry < today:
                 failures.append(f"{item['advisory']}: expired {item['expires']}")
-        except (KeyError, ValueError):
-            pass
+            elif expiry <= today + dt.timedelta(days=30):
+                print(f"warning: {item['advisory']} expires {expiry}", file=sys.stderr)
+        except (KeyError, TypeError, ValueError):
+            failures.append(f"{item.get('advisory', '<unknown>')}: invalid expiry")
     if failures:
         raise SystemExit("advisory policy failures:\n" + "\n".join(f"- {line}" for line in failures))
 
