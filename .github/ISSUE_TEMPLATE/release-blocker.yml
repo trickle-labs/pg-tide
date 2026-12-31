@@ -1,8 +1,8 @@
 name: Release-blocking issue
-description: Record a complete v0.47.0 P0/P1 release blocker or pilot/review finding.
-title: "[v0.47.0 blocker] "
+description: Record a complete P0/P1 release blocker or pilot/review finding.
+title: "[blocker] "
 labels:
-  - release-blocking
+  - priority/P1
 body:
   - type: markdown
     attributes:
@@ -65,7 +65,7 @@ body:
   - type: input
     id: milestone
     attributes:
-      label: v0.47.0 milestone
+      label: milestone
       placeholder: "v0.47.0"
     validations:
       required: true
