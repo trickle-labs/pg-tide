@@ -41,6 +41,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - name: Test release blocker pagination and failures
+        run: python3 scripts/test_release_blockers.py
       - name: Check repository hygiene
         run: python3 scripts/check_repository_hygiene.py
 
@@ -1025,6 +1027,8 @@ jobs:
             --no-owner --no-privileges \
             | grep -v '^--' \
             | grep -v '^$' \
+            | grep -v '^\\restrict ' \
+            | grep -v '^\\unrestrict ' \
             | sort > /tmp/fresh_schema.sql
 
       - name: Create upgrade schema (base install + apply all migrations)
@@ -1049,6 +1053,8 @@ jobs:
             --no-owner --no-privileges \
             | grep -v '^--' \
             | grep -v '^$' \
+            | grep -v '^\\restrict ' \
+            | grep -v '^\\unrestrict ' \
             | sort > /tmp/upgrade_schema.sql
 
       - name: Compare fresh and upgrade schema dumps
