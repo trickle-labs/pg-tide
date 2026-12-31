@@ -561,6 +561,17 @@ jobs:
           PG_TIDE_RELAY_BIN: "${{ github.workspace }}/target/debug/pg-tide"
         run: cargo test --package pg-tide-relay --test public_api_outbox_to_webhook_e2e -- --ignored --test-threads=1 --nocapture
 
+      - name: Stop and restart an instrumented relay at delivery boundaries
+        env:
+          PG_TIDE_E2E_DATABASE_URL: "postgres://postgres:postgres@127.0.0.1:5432/pgtide_e2e?sslmode=disable"
+          PG_TIDE_E2E_RELAY_BIN: "${{ github.workspace }}/target/debug/pg-tide"
+        run: |
+          cargo build --package pg-tide-relay --bin pg-tide --features test-failpoints
+          cargo test --package pg-tide-relay --features test-failpoints \
+            --test public_api_outbox_to_nats_e2e -- \
+            --ignored --exact crash_windows_with_real_jetstream --nocapture | tee crash-result.log
+          grep -q "test result: ok. 1 passed" crash-result.log
+
   public-api-kafka-e2e:
     name: Public API Outbox -> Kafka KRaft E2E
     runs-on: ubuntu-latest

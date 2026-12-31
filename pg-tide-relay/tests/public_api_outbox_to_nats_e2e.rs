@@ -417,3 +417,155 @@ async fn public_api_orders_only_ignores_other_outbox() {
 
     coord.stop().await;
 }
+
+#[cfg(feature = "test-failpoints")]
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the disposable public API database and a failpoint-enabled binary"]
+async fn crash_windows_with_real_jetstream() {
+    let admin_url = std::env::var(E2E_ENV).expect("PG_TIDE_E2E_DATABASE_URL must be set");
+
+    // ── NATS JetStream via testcontainers ────────────────────────────────
+    use testcontainers::runners::AsyncRunner;
+    use testcontainers::ImageExt;
+    let nats = testcontainers::GenericImage::new("nats", "2.11.0")
+        .with_exposed_port(testcontainers::core::ContainerPort::Tcp(4222))
+        .with_cmd(["-js"])
+        .start()
+        .await
+        .expect("start NATS with JetStream");
+    let nats_port = nats.get_host_port_ipv4(4222).await.expect("nats port");
+    let nats_url = format!("nats://127.0.0.1:{nats_port}");
+
+    let nats_client = connect_nats_with_retry(&nats_url).await;
+    let js = async_nats::jetstream::new(nats_client);
+    // Deterministic, generous dedup window so the coordinator-B replay below is
+    // deduplicated within the test lifetime.
+    js.create_stream(async_nats::jetstream::stream::Config {
+        name: STREAM.to_string(),
+        subjects: vec!["orders.>".to_string()],
+        duplicate_window: Duration::from_secs(120),
+        ..Default::default()
+    })
+    .await
+    .expect("create JetStream stream");
+
+    // ── Clean extension state + public setup ─────────────────────────────
+    let client = connect(&admin_url).await;
+    client
+        .batch_execute("DROP EXTENSION IF EXISTS pg_tide CASCADE; CREATE EXTENSION pg_tide;")
+        .await
+        .expect("CREATE EXTENSION pg_tide");
+
+    client
+        .execute(
+            "SELECT tide.outbox_create_if_not_exists('orders', 24, 10000, 'none')",
+            &[],
+        )
+        .await
+        .expect("outbox_create_if_not_exists");
+
+    let pipeline_cfg = serde_json::json!({
+        "name": "orders-nats",
+        "outbox": "orders",
+        "sink_type": "nats",
+        "config": { "url": nats_url, "allow_insecure": true, "subject": SUBJECT },
+        "batch_size": 50
+    });
+    client
+        .execute(
+            "SELECT tide.relay_set_outbox_v2($1::jsonb)",
+            &[&pipeline_cfg],
+        )
+        .await
+        .expect("relay_set_outbox_v2");
+
+    let markers = tempfile::tempdir().unwrap();
+    let mut previous = 0_i64;
+    for (point, committed) in [
+        ("after_poll_before_encode", false),
+        ("after_encode_before_publish", false),
+        ("after_sink_ack", false),
+        ("before_checkpoint_commit", false),
+        ("after_offset_db_commit_before_cleanup", true),
+        ("after_checkpoint_commit", true),
+    ] {
+        publish_business_event(&admin_url, point, "order.created").await;
+        let id: i64 = client
+            .query_one("SELECT max(id) FROM tide.tide_outbox_messages", &[])
+            .await
+            .unwrap()
+            .get(0);
+        let ready = markers.path().join(point);
+        let worker = RelayProcess::start_with_hook(&admin_url, "e2e-a", Some((point, &ready)));
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while std::fs::read_to_string(&ready).unwrap_or_default().trim() != point {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("worker never reached {point}"));
+        worker.stop().await;
+        let offset: i64 = client
+            .query_one(
+                "SELECT coalesce(max(last_change_id), 0) FROM tide.relay_consumer_offsets
+                 WHERE relay_group_id='e2e-a' AND pipeline_id='orders-nats' AND outbox_name='orders'",
+                &[],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(offset, if committed { id } else { previous }, "{point}");
+        let restarted = RelayProcess::start(&admin_url, "e2e-a");
+        assert_eq!(wait_for_offset(&client, id).await, id);
+        let events = receive(&js, "crash-observer", 1, Duration::from_secs(15)).await;
+        assert_eq!(events.len(), 1, "{point}");
+        let event: serde_json::Value = serde_json::from_slice(&events[0].payload).unwrap();
+        assert_eq!(event["payload"]["order_id"], point);
+        assert_eq!(event["dedup_key"], format!("outbox_orders:{id}:0"));
+        restarted.stop().await;
+        previous = id;
+    }
+
+    let ready = markers.path().join("during_replay");
+    let resume = markers.path().join("resume");
+    let bound = previous.to_string();
+    let mut replay = tokio::process::Command::new(std::env::var("PG_TIDE_E2E_RELAY_BIN").unwrap())
+        .args([
+            "--postgres-url", &admin_url, "--relay-group-id", "e2e-a",
+            "replay", "execute", "--pipeline", "orders-nats",
+            "--from-id", &bound, "--to-id", &bound, "--batch-size", "1",
+        ])
+        .env("PG_TIDE_FAILPOINT", "during_replay")
+        .env("PG_TIDE_FAILPOINT_READY", &ready)
+        .env("PG_TIDE_FAILPOINT_CONTINUE", &resume)
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while !ready.exists() {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("replay did not reach the barrier");
+    let live = RelayProcess::start(&admin_url, "e2e-a");
+    publish_business_event(&admin_url, "live", "order.created").await;
+    let advanced = wait_for_offset(&client, previous + 1).await;
+    std::fs::write(resume, b"go").unwrap();
+    assert!(tokio::time::timeout(Duration::from_secs(30), replay.wait())
+        .await
+        .unwrap()
+        .unwrap()
+        .success());
+    live.stop().await;
+    let final_offset: i64 = client
+        .query_one(
+            "SELECT last_change_id FROM tide.relay_consumer_offsets
+             WHERE relay_group_id='e2e-a' AND pipeline_id='orders-nats' AND outbox_name='orders'",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(final_offset, advanced);
+}
