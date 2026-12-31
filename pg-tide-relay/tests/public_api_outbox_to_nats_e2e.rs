@@ -469,8 +469,8 @@ async fn crash_windows_with_real_jetstream() {
         "name": "orders-nats",
         "outbox": "orders",
         "sink_type": "nats",
-        "config": { "url": nats_url, "allow_insecure": true, "subject": SUBJECT,
-                    "dlq": {"enabled": true, "max_retries": 0} },
+        "config": { "url": nats_url, "allow_insecure": true, "subject": SUBJECT },
+        "dlq": {"enabled": true, "max_retries": 0},
         "batch_size": 50
     });
     client
