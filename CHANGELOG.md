@@ -67,9 +67,9 @@ For future plans and upcoming features, see [ROADMAP.md](ROADMAP.md).
 ## Unreleased
 
 - Fixed partitioned outbox retention to delete only the exact locked rows by
-  matching both `tableoid` and `ctid`. ID-range deployments on v0.43.0 through
-  v0.54.0 should pause mutating retention sweeps until they install a package
-  containing this fix; see [maintenance guidance](docs/src/operations/maintenance.md#partitioned-retention-correction).
+  matching the locked primary-key IDs and requested outbox. ID-range deployments
+  on v0.43.0 through v0.54.0 should pause mutating retention sweeps until
+  they install a package containing this fix; see [maintenance guidance](docs/src/operations/maintenance.md#partitioned-retention-correction).
 
 ---
 
