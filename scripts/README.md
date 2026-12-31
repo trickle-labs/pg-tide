@@ -32,3 +32,23 @@ script only when its caller, contract, or procedure is listed here.
 - `run_quickstart_sql.py`: runs marked Quick Start SQL.
 - `run_required_test.py`: records required-test execution evidence.
 - `test_extension_cleanroom.py`: runs the packaged extension clean-room test.
+
+## Independent operator drills
+
+Run `python3 scripts/check_drill_evidence.py COMMIT ARTIFACT_SHA256 --template > candidate.json`
+at the candidate checkout. Supply the full commit and lowercase SHA-256 digest of the
+tested package. Preserve the historical release records. Start with a clean checkout,
+install the packaged CLI and deliver the first event before exercising the runbooks.
+Prioritize cleanup and disk growth, DLQ recovery, lag, restore and rollback.
+
+For each pending row record both GitHub logins, ISO date, specific observation,
+sanitized HTTPS evidence link and raw evidence SHA-256. Record undocumented steps
+as a list, empty when none. Keep failures in the evidence history and link the
+correction and independent rerun before changing the outcome to `passed`.
+Operations and release management each supply a decision object containing
+`by`, `decision`, `commit`, `artifact_sha256` and `evidence`. Both must be approved.
+
+Run `python3 scripts/check_drill_evidence.py COMMIT ARTIFACT_SHA256 --record candidate.json`.
+This checks structure and candidate consistency. Reviewers must still verify the
+linked contents, digests, identities and actual outcomes. The fixtures in
+`test_drill_evidence.py` never count as release evidence.
