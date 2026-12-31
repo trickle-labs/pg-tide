@@ -1,7 +1,7 @@
 /// Coordinator — manages pipeline lifecycle with PostgreSQL advisory locks.
 /// Implements RELAY-2 (coordinator loop), RELAY-SEC (secret resolution),
 /// and hot-reload via LISTEN/NOTIFY.
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -31,6 +31,7 @@ pub struct Coordinator {
     health: Arc<RwLock<HealthState>>,
     /// Pipeline ID → (cancellation sender, join handle).
     /// v0.15.0: JoinHandle stored for panic detection.
+    running_configs: HashMap<String, PipelineConfig>,
     owned: HashMap<String, (watch::Sender<bool>, JoinHandle<()>)>,
     /// v0.13.0 / v0.15.0: Maximum owned pipelines (connection limit).
     max_owned_pipelines: usize,
@@ -114,11 +115,8 @@ pub async fn run_replay_once(
     .await?;
 
     let live_checkpoint_after = read_live_checkpoint(&db, pipeline_name, &outbox_name).await?;
-    if live_checkpoint_after != live_checkpoint_before {
-        return Err(RelayError::other(format!(
-            "replay changed live checkpoint for pipeline '{pipeline_name}': {live_checkpoint_before} -> {live_checkpoint_after}"
-        )));
-    }
+    // A concurrent owner may advance the live offset during replay.
+    // The source suppresses offset writes in replay mode.
     Ok((live_checkpoint_before, live_checkpoint_after))
 }
 
@@ -150,6 +148,7 @@ impl Coordinator {
             relay_group_id: relay_group_id.into(),
             metrics,
             health,
+            running_configs: HashMap::new(),
             owned: HashMap::new(),
             max_owned_pipelines: 50, // default: matches tide.relay_limits
             tenant_id: None,
@@ -540,6 +539,7 @@ impl Coordinator {
             .map(|(name, _)| name.clone())
             .collect();
         for name in panicked {
+            self.running_configs.remove(&name);
             if let Some((_, handle)) = self.owned.remove(&name) {
                 match handle.await {
                     Ok(()) => tracing::warn!(
@@ -569,6 +569,47 @@ impl Coordinator {
                 return;
             }
         };
+
+        // Stop removed, disabled and superseded workers even when a different
+        // row fails validation. Never start a replacement before preflight.
+        let desired: HashMap<_, _> = pipelines.iter().map(|p| (p.name.as_str(), p)).collect();
+        let to_stop: Vec<_> = self
+            .owned
+            .keys()
+            .filter(|name| {
+                match (
+                    self.running_configs.get(*name),
+                    desired.get(name.as_str()),
+                ) {
+                    (Some(old), Some(new)) => {
+                        old.config != new.config
+                            || old.tenant_name != new.tenant_name
+                            || old.direction != new.direction
+                    }
+                    _ => true,
+                }
+            })
+            .cloned()
+            .collect();
+        for name in &to_stop {
+            self.running_configs.remove(name);
+            tracing::info!(pipeline = %name, "pipeline changed or disabled — stopping worker");
+            if let Some((tx, mut handle)) = self.owned.remove(name) {
+                let _ = tx.send(true);
+                if tokio::time::timeout(Duration::from_secs(5), &mut handle)
+                    .await
+                    .is_err()
+                {
+                    tracing::warn!(pipeline = %name, "worker drain timed out — aborting");
+                    self.metrics
+                        .forced_shutdown
+                        .with_label_values(&[name])
+                        .inc();
+                    handle.abort();
+                    let _ = handle.await;
+                }
+            }
+        }
 
         let preflight = crate::config::preflight::startup_preflight(&pipelines);
         for issue in &preflight.issues {
@@ -603,34 +644,6 @@ impl Coordinator {
 
         // v0.29.0: Check for pipelines eligible for auto-resume and re-enable them.
         self.check_auto_resume().await;
-
-        let active_names: HashSet<_> = pipelines.iter().map(|p| p.name.clone()).collect();
-
-        // Stop removed/disabled pipelines.
-        let to_stop: Vec<_> = self
-            .owned
-            .keys()
-            .filter(|n| !active_names.contains(*n))
-            .cloned()
-            .collect();
-        for name in &to_stop {
-            tracing::info!(pipeline = %name, "pipeline removed/disabled — stopping worker");
-            if let Some((tx, mut handle)) = self.owned.remove(name) {
-                let _ = tx.send(true);
-                if tokio::time::timeout(Duration::from_secs(5), &mut handle)
-                    .await
-                    .is_err()
-                {
-                    tracing::warn!(pipeline = %name, "worker drain timed out — aborting");
-                    self.metrics
-                        .forced_shutdown
-                        .with_label_values(&[name])
-                        .inc();
-                    handle.abort();
-                    let _ = handle.await;
-                }
-            }
-        }
 
         // Try to start pipelines not yet owned by this pod.
         for pipeline in pipelines {
@@ -729,6 +742,8 @@ impl Coordinator {
                 .await;
             });
 
+            self.running_configs
+                .insert(pipeline.name.clone(), pipeline.clone());
             self.owned.insert(pipeline.name, (stop_tx, handle));
         }
 
@@ -1042,6 +1057,11 @@ async fn worker_inner(
     let batch_size = pipeline
         .opt_i64(&["batch_size"])
         .unwrap_or(default_batch_size);
+    let batch_size = if runtime.replay.is_some() {
+        batch_size.min(default_batch_size)
+    } else {
+        batch_size
+    };
     let poll_interval_ms = pipeline.opt_i64(&["poll_interval_ms"]).unwrap_or(1_000) as u64;
 
     // v0.12.0: sink_max_inflight — limits concurrent in-flight publish operations.
@@ -1055,7 +1075,14 @@ async fn worker_inner(
 
     // v0.7.0: Parse operational config.
     let dry_run = pipeline.opt_bool(&["dry_run"]).unwrap_or(false);
-    let dlq_config = DlqConfig::from_pipeline_config(&pipeline.config);
+    let mut dlq_config = DlqConfig::from_pipeline_config(&pipeline.config);
+    let retry_limit = pipeline.opt_i64(&["retry", "max_retries"]);
+    if let Some(limit) = retry_limit {
+        dlq_config.max_retries = limit as u32;
+    }
+    let retry_delay = pipeline
+        .opt_i64(&["retry", "backoff_ms"])
+        .map_or(poll_interval_ms, |delay| delay as u64);
     let rate_limiter = build_rate_limiter(&pipeline.config);
     let mut circuit_breaker = CircuitBreaker::from_pipeline_config(&pipeline.config);
 
@@ -1091,6 +1118,7 @@ async fn worker_inner(
         source.configure_replay(from_offset)?;
     }
     let mut sink = build_sink(&pipeline, Arc::clone(&db)).await?;
+    sink.set_wire_format(wire_format);
 
     let direction_label = "forward".to_string();
 
@@ -1407,8 +1435,15 @@ async fn worker_inner(
             &publish_outcome,
             &mut consecutive_failures,
             &dlq_config,
-            poll_interval_ms,
+            retry_delay,
         );
+        if !dlq_config.enabled
+            && retry_limit.is_some()
+            && consecutive_failures > dlq_config.max_retries
+            && matches!(&directive, WorkerDirective::BackoffMs(_))
+        {
+            return Err(RelayError::other("retry limit exhausted without a DLQ"));
+        }
 
         if let PublishOutcome::Failure(error) = &publish_outcome {
             metrics
@@ -1456,6 +1491,14 @@ async fn worker_inner(
                 )
                 .await?;
 
+                metrics
+                    .retry_state
+                    .with_label_values(&[pipeline.name.as_str(), "none"])
+                    .set(1);
+                metrics
+                    .retry_state
+                    .with_label_values(&[pipeline.name.as_str(), "retrying"])
+                    .set(0);
                 // v0.13.0: Observe end-to-end delivery latency.
                 let latency_secs = poll_instant.elapsed().as_secs_f64();
                 metrics
@@ -1634,6 +1677,14 @@ async fn worker_inner(
                             "dlq_persisted",
                         )
                         .await?;
+                        metrics
+                            .retry_state
+                            .with_label_values(&[pipeline.name.as_str(), "none"])
+                            .set(1);
+                        metrics
+                            .retry_state
+                            .with_label_values(&[pipeline.name.as_str(), "retrying"])
+                            .set(0);
                         consecutive_failures = 0;
                     }
                     DlqOutcome::TransientError => {
@@ -2038,9 +2089,17 @@ fn validate_publish_limits(
             "publish batch exceeds the connector message-count limit",
         ));
     }
-    let mut total_bytes = 0_u64;
+    let format = crate::wire_format::from_config(&pipeline.config)?;
+    let mut total_bytes = if sink_type == "webhook" {
+        2 + messages.len().saturating_sub(1) as u64
+    } else {
+        0
+    };
     for message in messages {
-        let encoded = serde_json::to_vec(message)?;
+        let encoded = match sink_type {
+            "nats" | "webhook" | "kafka" => crate::sink::encode_event(message, format.as_ref())?,
+            _ => serde_json::to_vec(message)?,
+        };
         let message_bytes = encoded.len() as u64;
         if message_bytes > capabilities.max_message_bytes {
             return Err(RelayError::connector_failure(

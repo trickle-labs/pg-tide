@@ -196,12 +196,22 @@ fn relay_set_outbox_v2_impl(config: pgrx::JsonB) -> Result<(), PgTideError> {
         .get("config")
         .cloned()
         .unwrap_or(serde_json::Value::Object(Default::default()));
-    let batch_size = obj["batch_size"].as_i64().unwrap_or(100) as i32;
-    if !(1..=10_000).contains(&batch_size) {
-        return Err(PgTideError::InvalidArgument(
-            "relay_set_outbox_v2: batch_size must be between 1 and 10000".to_string(),
-        ));
-    }
+    let maximum = match sink_type {
+        "nats" | "kafka" | "webhook" => 100,
+        "inbox" | "pg_outbox" => 1_000,
+        _ => 10_000,
+    };
+    let batch_size = match obj.get("batch_size") {
+        None => 100,
+        Some(value) => value
+            .as_i64()
+            .filter(|size| (1..=maximum).contains(size))
+            .ok_or_else(|| {
+                PgTideError::InvalidArgument(format!(
+                    "relay_set_outbox_v2: batch_size must be an integer from 1 to {maximum}"
+                ))
+            })?,
+    };
     let enabled = obj["enabled"].as_bool().unwrap_or(true);
     let wire_format = obj
         .get("wire_format")
@@ -217,7 +227,7 @@ fn relay_set_outbox_v2_impl(config: pgrx::JsonB) -> Result<(), PgTideError> {
         return Err(PgTideError::OutboxNotFound(outbox.to_string()));
     }
 
-    let full_config = serde_json::json!({
+    let mut full_config = serde_json::json!({
         "source_type": source_type,
         "source": { "outbox": outbox },
         "sink_type": sink_type,
@@ -225,6 +235,27 @@ fn relay_set_outbox_v2_impl(config: pgrx::JsonB) -> Result<(), PgTideError> {
         "batch_size": batch_size,
         "wire_format": wire_format,
     });
+    for section in ["retry", "dlq"] {
+        if let Some(policy) = obj.get(section) {
+            let fields = policy.as_object().ok_or_else(|| {
+                PgTideError::InvalidArgument(format!("{section} must be an object"))
+            })?;
+            for (key, value) in fields {
+                let valid = match (section, key.as_str()) {
+                    (_, "max_retries") => value.as_i64().is_some_and(|v| (0..=100_000).contains(&v)),
+                    ("dlq", "enabled") => value.is_boolean(),
+                    ("retry", "backoff_ms") => value.as_i64().is_some_and(|v| v >= 0),
+                    _ => false,
+                };
+                if !valid {
+                    return Err(PgTideError::InvalidArgument(format!(
+                        "invalid {section}.{key}"
+                    )));
+                }
+            }
+            full_config[section] = policy.clone();
+        }
+    }
     let full_str = serde_json::to_string(&full_config)
         .map_err(|e| PgTideError::SpiError(format!("serialize config: {e}")))?;
 
@@ -541,6 +572,28 @@ mod tests {
 
     // ── relay_set_outbox_v2 / relay_set_inbox_v2 ───────────────────────────
     // v0.36.0: positional forms removed; all tests use v2 (JSONB) API.
+
+    #[pg_test]
+    fn test_batch_limits_before_catalog_update() {
+        setup_outbox("batch-test");
+        let mut doc = serde_json::json!({
+            "name": "batch-limits", "outbox": "batch-test", "sink_type": "nats",
+            "config": {"url": "nats://localhost:4222"}, "batch_size": 100,
+            "retry": {"max_retries": 2, "backoff_ms": 123}, "dlq": {"enabled": true}
+        });
+        crate::relay::relay_set_outbox_v2(pgrx::JsonB(doc.clone()));
+        for size in [101_i64, 200, 4_294_967_297] {
+            doc["batch_size"] = serde_json::json!(size);
+            assert!(crate::relay::relay_set_outbox_v2_impl(pgrx::JsonB(doc.clone())).is_err());
+        }
+        let saved = Spi::get_one::<bool>(
+            "SELECT config->>'batch_size' = '100' AND config #>> '{retry,backoff_ms}' = '123'
+             AND config #>> '{dlq,enabled}' = 'true'
+             FROM tide.relay_outbox_config WHERE name = 'batch-limits'",
+        )
+        .unwrap();
+        assert_eq!(saved, Some(true));
+    }
 
     #[pg_test]
     fn test_relay_set_outbox_creates_config() {

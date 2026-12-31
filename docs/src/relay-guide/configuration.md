@@ -136,10 +136,10 @@ SELECT tide.relay_set_outbox_v2(
 
 ```sql
 -- Disable a pipeline (relay will stop it on next discovery cycle)
-SELECT tide.relay_enable('orders-nats', false);
+SELECT tide.relay_disable('orders-nats');
 
 -- Re-enable
-SELECT tide.relay_enable('orders-nats', true);
+SELECT tide.relay_enable('orders-nats');
 ```
 
 Pipeline changes are picked up via:
@@ -150,7 +150,7 @@ Pipeline changes are picked up via:
 
 ## Hot Reload
 
-The relay watches for `NOTIFY` signals on the `tide_relay_config_changed` channel. When you modify a pipeline via `tide.relay_set_outbox_v2()`, the trigger fires a notification and the relay reloads within seconds — no restart required.
+The relay watches for `NOTIFY` signals on the `tide_relay_config` channel. When you modify a pipeline via `tide.relay_set_outbox_v2()`, the trigger fires a notification and the relay reloads within seconds — no restart required.
 
 If `LISTEN` is interrupted (connection blip), the periodic discovery poll acts as a safety net.
 
@@ -237,3 +237,14 @@ sink_max_inflight = 5000
 # systemd unit or container entrypoint
 PG_TIDE_DRAIN_TIMEOUT=60 pg-tide run --config /etc/pg-tide/relay.toml
 ```
+
+### Retry policy
+
+The optional top-level `retry.backoff_ms` sets a fixed publish retry delay. It
+defaults to the polling interval. `retry.max_retries` counts retries after the
+initial attempt and takes precedence over `dlq.max_retries`. Zero allows only
+the initial attempt. Permanent errors bypass retries. With DLQ enabled,
+exhaustion routes the batch to durable storage before checkpointing. Without a
+DLQ an explicit limit ends the worker without checkpointing. Discovery can
+start a new worker with a fresh budget. Omitting both policies retains
+unbounded transient retries. A successful publish resets the retry count.
