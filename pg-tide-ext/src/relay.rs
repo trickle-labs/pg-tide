@@ -242,7 +242,9 @@ fn relay_set_outbox_v2_impl(config: pgrx::JsonB) -> Result<(), PgTideError> {
             })?;
             for (key, value) in fields {
                 let valid = match (section, key.as_str()) {
-                    (_, "max_retries") => value.as_i64().is_some_and(|v| (0..=100_000).contains(&v)),
+                    (_, "max_retries") => {
+                        value.as_i64().is_some_and(|v| (0..=100_000).contains(&v))
+                    }
                     ("dlq", "enabled") => value.is_boolean(),
                     ("retry", "backoff_ms") => value.as_i64().is_some_and(|v| v >= 0),
                     _ => false,

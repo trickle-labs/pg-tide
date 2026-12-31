@@ -576,19 +576,16 @@ impl Coordinator {
         let to_stop: Vec<_> = self
             .owned
             .keys()
-            .filter(|name| {
-                match (
-                    self.running_configs.get(*name),
-                    desired.get(name.as_str()),
-                ) {
+            .filter(
+                |name| match (self.running_configs.get(*name), desired.get(name.as_str())) {
                     (Some(old), Some(new)) => {
                         old.config != new.config
                             || old.tenant_name != new.tenant_name
                             || old.direction != new.direction
                     }
                     _ => true,
-                }
-            })
+                },
+            )
             .cloned()
             .collect();
         for name in &to_stop {
