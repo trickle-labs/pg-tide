@@ -812,7 +812,7 @@ async fn upsert_runtime_status(
     relay_group_id: &str,
     pipeline: &PipelineConfig,
     owner_token: Option<&str>,
-) {
+) -> bool {
     let direction = "forward";
     if let Err(error) = db
         .execute(
@@ -850,6 +850,51 @@ async fn upsert_runtime_status(
             %error,
             "runtime status write failed; delivery state remains authoritative"
         );
+        return false;
+    }
+    true
+}
+
+struct WorkerGauges(Arc<RelayMetrics>, String, String);
+
+impl Drop for WorkerGauges {
+    fn drop(&mut self) {
+        self.0.forget_worker(&self.1, &self.2);
+    }
+}
+
+async fn refresh_depths(db: &Client, group: &str, p: &PipelineConfig, metrics: &RelayMetrics) {
+    let outbox = p.opt_str(&["source", "outbox"]).unwrap_or(&p.name);
+    let consumer_group = p.opt_str(&["source", "consumer_group"]);
+    // A single snapshot. Omit oversized counts instead of reporting a false ceiling.
+    let query = db.query_one(
+        "WITH frontier AS (
+            SELECT CASE WHEN $4::text IS NULL THEN COALESCE((
+                SELECT last_change_id FROM tide.relay_consumer_offsets
+                WHERE relay_group_id=$1 AND pipeline_id=$2 AND outbox_name=$3
+            ), 0) ELSE (
+                SELECT min(committed_offset) FROM tide.tide_consumer_offsets WHERE group_name=$4
+            ) END AS pos
+        )
+        SELECT (SELECT count(*) FROM (SELECT 1 FROM tide.relay_dlq
+                    WHERE pipeline_name=$2 AND NOT resolved LIMIT 10001) d),
+               CASE WHEN pos IS NOT NULL THEN (SELECT count(*) FROM (
+                    SELECT 1 FROM tide.tide_outbox_messages
+                    WHERE outbox_name=$3 AND id>pos LIMIT 10001) m) END
+        FROM frontier",
+        &[&group, &p.name, &outbox, &consumer_group],
+    ).await;
+    let depth = query.as_ref().ok().map(|row| row.get::<_, i64>(0));
+    let lag = query.as_ref().ok().and_then(|row| row.get::<_, Option<i64>>(1));
+    for (gauge, labels, sample) in [
+        (&metrics.dlq_depth, vec![p.name.as_str()], depth),
+        (&metrics.consumer_lag, vec![p.name.as_str(), p.tenant_name.as_str()], lag),
+    ] {
+        if let Some(value) = sample.filter(|n| *n <= 10000) {
+            gauge.with_label_values(&labels).set(value);
+        } else {
+            let _ = gauge.remove_label_values(&labels);
+        }
     }
 }
 
@@ -922,6 +967,7 @@ async fn run_pipeline_worker(
 ) {
     let name = pipeline.name.clone();
     let tenant_label = pipeline.tenant_name.clone();
+    let _gauges = WorkerGauges(metrics.clone(), name.clone(), tenant_label.clone());
     let status_pipeline = pipeline.clone();
     let status_enabled = runtime_status_available(&db).await;
     let owner_token = uuid::Uuid::new_v4().to_string();
@@ -932,9 +978,10 @@ async fn run_pipeline_worker(
         .with_label_values(&[&name, &tenant_label])
         .set(1);
     mark_pipeline_health(&health, &name, &tenant_label, true).await;
-    if status_enabled {
-        upsert_runtime_status(&db, &relay_group_id, &pipeline, Some(&owner_token)).await;
+    if status_enabled && upsert_runtime_status(&db, &relay_group_id, &pipeline, Some(&owner_token)).await {
+        metrics.heartbeat(&name);
     }
+    refresh_depths(&db, &relay_group_id, &pipeline, &metrics).await;
 
     let worker = worker_inner(
         pipeline,
@@ -1146,20 +1193,15 @@ async fn worker_inner(
     let mut next_retry_scan = Instant::now();
 
     loop {
-        if runtime.status_enabled && last_runtime_heartbeat.elapsed() >= Duration::from_secs(30) {
-            upsert_runtime_status(
-                &db,
-                &runtime.relay_group_id,
-                &pipeline,
-                Some(&runtime.owner_token),
-            )
-            .await;
+        if runtime.replay.is_none() && last_runtime_heartbeat.elapsed() >= Duration::from_secs(30) {
+            if runtime.status_enabled && upsert_runtime_status(
+                &db, &runtime.relay_group_id, &pipeline, Some(&runtime.owner_token),
+            ).await {
+                metrics.heartbeat(&pipeline.name);
+            }
+            refresh_depths(&db, &runtime.relay_group_id, &pipeline, &metrics).await;
             last_runtime_heartbeat = Instant::now();
         }
-        metrics
-            .pipeline_heartbeat_age
-            .with_label_values(&[pipeline.name.as_str()])
-            .set(0);
         if *stop_rx.borrow() {
             crate::test_failpoint!("during_shutdown", &pipeline.name)?;
             break;
@@ -1654,10 +1696,6 @@ async fn worker_inner(
                 .await
                 {
                     DlqOutcome::Written => {
-                        metrics
-                            .dlq_depth
-                            .with_label_values(&[pipeline.name.as_str()])
-                            .add(entries.len() as i64);
                         metrics
                             .delivery_stage_total
                             .with_label_values(&[
