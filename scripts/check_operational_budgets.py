@@ -205,7 +205,7 @@ def validate_run(result: dict[str, Any], label: str) -> None:
     ):
         raise BudgetError(f"{label}: dirty checkout")
     correctness = result.get("correctness")
-    if result.get("correctness_failed") is True or correctness in {"failed", "correctness_failed", False}:
+    if result.get("correctness_failed") is True or correctness in ("failed", "correctness_failed", False):
         raise BudgetError(f"{label}: correctness failed")
     if isinstance(correctness, dict) and correctness.get("status") not in {None, "pass", "passed", "ok"}:
         raise BudgetError(f"{label}: correctness failed")
@@ -263,7 +263,7 @@ def repeated_check(config: dict[str, Any], baseline: dict[str, Any], results: li
         if len(results) < minimum:
             raise BudgetError(f"need at least {minimum} result(s), got {len(results)}")
         for index, result in enumerate(results, 1):
-            if profile and result.get("profile") not in {None, profile}:
+            if profile and result.get("profile") != profile:
                 raise BudgetError(f"result {index}: profile does not match {profile}")
             validate_run(result, f"result {index}")
         expected_env = selected_baseline.get("environment") or baseline.get("environment")
