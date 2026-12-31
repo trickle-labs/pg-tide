@@ -94,6 +94,10 @@ pub async fn insert_batch(db: &Arc<Client>, entries: &[DlqEntry]) -> Result<(), 
             return Err(error);
         }
     }
+    if let Err(error) = crate::test_failpoint!("during_dlq_write", &entries[0].pipeline_name) {
+        db.batch_execute("ROLLBACK").await?;
+        return Err(error);
+    }
     db.batch_execute("COMMIT").await.map_err(RelayError::from)
 }
 

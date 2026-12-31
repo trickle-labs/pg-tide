@@ -443,6 +443,7 @@ async fn crash_windows_with_real_jetstream() {
     js.create_stream(async_nats::jetstream::stream::Config {
         name: STREAM.to_string(),
         subjects: vec!["orders.>".to_string()],
+        max_message_size: 2048,
         duplicate_window: Duration::from_secs(120),
         ..Default::default()
     })
@@ -468,7 +469,8 @@ async fn crash_windows_with_real_jetstream() {
         "name": "orders-nats",
         "outbox": "orders",
         "sink_type": "nats",
-        "config": { "url": nats_url, "allow_insecure": true, "subject": SUBJECT },
+        "config": { "url": nats_url, "allow_insecure": true, "subject": SUBJECT,
+                    "dlq": {"enabled": true, "max_retries": 0} },
         "batch_size": 50
     });
     client
@@ -568,4 +570,91 @@ async fn crash_windows_with_real_jetstream() {
         .unwrap()
         .get(0);
     assert_eq!(final_offset, advanced);
+    let observed = receive(&js, "crash-observer", 1, Duration::from_secs(15)).await;
+    assert_eq!(observed.len(), 1);
+    previous = advanced;
+
+    async fn barrier(path: &std::path::Path, name: &str) {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while std::fs::read_to_string(path).unwrap_or_default().trim() != name {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("missing marker for {name}"));
+    }
+
+    async fn durable_state(client: &tokio_postgres::Client, id: i64) -> (i64, i64) {
+        let row = client
+            .query_one(
+                "SELECT last_change_id, (SELECT count(*) FROM tide.relay_dlq
+                    WHERE pipeline_name='orders-nats' AND dedup_key=$1)
+                 FROM tide.relay_consumer_offsets
+                 WHERE relay_group_id='e2e-a' AND pipeline_id='orders-nats' AND outbox_name='orders'",
+                &[&format!("outbox_orders:{id}:0")],
+            )
+            .await
+            .unwrap();
+        (row.get(0), row.get(1))
+    }
+
+    for (point, count) in [("during_dlq_write", 0), ("after_dlq_commit", 1)] {
+        // Fits the outbox but exceeds this stream's 2 KiB limit.
+        publish_business_event(&admin_url, &"x".repeat(4096), "order.created").await;
+        let id: i64 = client
+            .query_one("SELECT max(id) FROM tide.tide_outbox_messages", &[])
+            .await
+            .unwrap()
+            .get(0);
+        let marker = markers.path().join(point);
+        let worker = RelayProcess::start_with_hook(&admin_url, "e2e-a", Some((point, &marker)));
+        barrier(&marker, point).await;
+        assert_eq!(durable_state(&client, id).await, (previous, count));
+        worker.stop().await;
+        assert_eq!(durable_state(&client, id).await, (previous, count));
+        let restarted = RelayProcess::start(&admin_url, "e2e-a");
+        assert_eq!(wait_for_offset(&client, id).await, id);
+        assert_eq!(durable_state(&client, id).await, (id, 1));
+        restarted.stop().await;
+        previous = id;
+    }
+
+    for point in ["ownership_connection_lost", "during_shutdown"] {
+        let marker = markers.path().join(point);
+        let tagged = format!("{admin_url}{}application_name=crash_{point}",
+            if admin_url.contains('?') { '&' } else { '?' });
+        publish_business_event(&admin_url, point, "order.created").await;
+        let worker = RelayProcess::start_with_hook(&tagged, "e2e-a", Some((point, &marker)));
+        let committed = wait_for_offset(&client, previous + 1).await;
+        if point == "ownership_connection_lost" {
+            // Only the disposable worker's advisory-lock session in this database.
+            let terminated: bool = client.query_one(
+                "SELECT pg_terminate_backend(pid) FROM pg_stat_activity
+                 WHERE datname=current_database() AND application_name=$1
+                 AND pid IN (SELECT pid FROM pg_locks WHERE locktype='advisory'
+                             AND granted AND classid=hashtext('e2e-a')::oid AND objsubid=2)",
+                &[&format!("crash_{point}")],
+            ).await.unwrap().get(0);
+            assert!(terminated);
+        } else {
+            worker.request_shutdown();
+        }
+        barrier(&marker, point).await;
+        worker.stop().await;
+        assert_eq!(durable_state(&client, committed).await, (committed, 0));
+        publish_business_event(&admin_url, "handoff", "order.created").await;
+        let next = RelayProcess::start(&admin_url, "e2e-a");
+        previous = wait_for_offset(&client, committed + 1).await;
+        let events = receive(&js, "crash-observer", 2, Duration::from_secs(15)).await;
+        assert_eq!(events.len(), 2);
+        for (message, id, expected) in [
+            (&events[0], committed, point),
+            (&events[1], previous, "handoff"),
+        ] {
+            let event: serde_json::Value = serde_json::from_slice(&message.payload).unwrap();
+            assert_eq!(event["payload"]["order_id"], expected);
+            assert_eq!(event["dedup_key"], format!("outbox_orders:{id}:0"));
+        }
+        next.stop().await;
+    }
 }

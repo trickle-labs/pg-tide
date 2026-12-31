@@ -50,6 +50,16 @@ impl RelayProcess {
         Self { child: Some(child) }
     }
 
+    #[cfg(feature = "test-failpoints")]
+    pub fn request_shutdown(&self) {
+        let pid = self.child.as_ref().unwrap().id().to_string();
+        assert!(Command::new("kill")
+            .args(["-TERM", &pid])
+            .status()
+            .unwrap()
+            .success());
+    }
+
     pub async fn stop(mut self) {
         let Some(mut child) = self.child.take() else {
             return;
