@@ -47,7 +47,7 @@ def write_failure(output: Path, status: str, message: str, image: str) -> None:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT)
+    parser.add_argument("--output", type=Path, default=Path(os.environ.get("PG_TIDE_CLEANROOM_OUTPUT", DEFAULT_OUTPUT)))
     parser.add_argument("--image", help="override the generated Docker image tag")
     args = parser.parse_args()
 
