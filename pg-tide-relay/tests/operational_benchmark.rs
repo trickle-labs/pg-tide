@@ -234,8 +234,10 @@ pub async fn run_operational_benchmark() {
         )
         .await
         .expect("create benchmark consumer");
-    let mut positions: HashMap<String, usize> = pipelines.iter()
-        .map(|(_, subject)| (subject.clone(), 0)).collect();
+    let mut positions: HashMap<String, usize> = pipelines
+        .iter()
+        .map(|(_, subject)| (subject.clone(), 0))
+        .collect();
     let (done, mut completion) = tokio::sync::oneshot::channel::<usize>();
     let reader = tokio::spawn(async move {
         let mut expected = None;
@@ -257,15 +259,25 @@ pub async fn run_operational_benchmark() {
             if expected == Some(received) {
                 break;
             }
-            assert!(!deadline.is_some_and(|end| Instant::now() >= end), "drain timeout");
-            let mut batch = consumer.fetch().max_messages(100)
-                .expires(Duration::from_millis(500)).messages().await.expect("fetch");
+            assert!(
+                !deadline.is_some_and(|end| Instant::now() >= end),
+                "drain timeout"
+            );
+            let mut batch = consumer
+                .fetch()
+                .max_messages(100)
+                .expires(Duration::from_millis(500))
+                .messages()
+                .await
+                .expect("fetch");
             while let Some(item) = batch.next().await {
                 let message = item.expect("fetch message");
                 let body: Value = serde_json::from_slice(&message.payload).unwrap();
                 let seq = body["payload"]["sequence"].as_u64().unwrap() as usize;
                 let stamp = body["payload"]["published_at_us"].as_i64().unwrap();
-                let next = positions.get_mut(&message.subject.to_string()).expect("unknown route");
+                let next = positions
+                    .get_mut(&message.subject.to_string())
+                    .expect("unknown route");
                 message.ack().await.expect("ack");
                 if seq < *next {
                     duplicates += 1;
@@ -273,7 +285,11 @@ pub async fn run_operational_benchmark() {
                 }
                 assert_eq!(seq, *next, "gap on {}", message.subject);
                 *next += 1;
-                record_sample(&mut samples, received, (unix_micros() - stamp) as f64 / 1000.0);
+                record_sample(
+                    &mut samples,
+                    received,
+                    (unix_micros() - stamp) as f64 / 1000.0,
+                );
                 received += 1;
             }
         }
@@ -326,7 +342,11 @@ pub async fn run_operational_benchmark() {
             .commit()
             .await
             .expect("commit benchmark transaction");
-        record_sample(&mut publish_latencies, published, started.elapsed().as_secs_f64() * 1_000_000.0);
+        record_sample(
+            &mut publish_latencies,
+            published,
+            started.elapsed().as_secs_f64() * 1_000_000.0,
+        );
         published += 1;
     }
 
@@ -402,7 +422,6 @@ pub async fn run_operational_benchmark() {
         file_descriptors: process_finished.file_descriptors,
         cpu_seconds: (process_finished.cpu_seconds - process_started.cpu_seconds).max(0.0),
     };
-
 
     let rustc = Command::new("rustc").arg("--version").output().unwrap();
     assert!(rustc.status.success());
@@ -871,7 +890,10 @@ fn write_result(output: &Path, document: &Value) {
         output.starts_with("target"),
         "benchmark output must stay below target/"
     );
-    let output = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().join(output);
+    let output = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .join(output);
     if let Some(parent) = output.parent() {
         fs::create_dir_all(parent).expect("create benchmark output directory");
     }

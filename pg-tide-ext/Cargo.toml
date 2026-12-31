@@ -2,6 +2,7 @@
 name = "pg-tide-ext"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 description = "pg_tide PostgreSQL extension — transactional outbox, idempotent inbox, relay catalog"
