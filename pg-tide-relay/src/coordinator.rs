@@ -1267,6 +1267,9 @@ async fn worker_inner(
                     break;
                 }
                 PollOutcome::TransientError(e) => {
+                    if is_replay {
+                        return Err(e);
+                    }
                     // v0.15.0: Permanent errors stop the pipeline immediately.
                     // v0.18.0: Replace LCG pseudo-random jitter with rand::thread_rng()
                     // so concurrent pipelines failing at the same instant do not choose
@@ -1492,6 +1495,19 @@ async fn worker_inner(
             .with_label_values(&[pipeline.name.as_str(), sink.name()])
             .observe(publish_duration);
 
+        // Replay is a bounded operator invocation, not a live worker. Return
+        // the actual sink failure instead of retrying indefinitely or recording
+        // a live DLQ disposition for a historical event.
+        if is_replay {
+            match publish_outcome {
+                PublishOutcome::Failure(error) => return Err(error),
+                PublishOutcome::CircuitBreakerOpen => {
+                    return Err(RelayError::other("replay sink circuit breaker is open"));
+                }
+                PublishOutcome::Success => {}
+            }
+        }
+
         // v0.27.0: Use handle_publish_outcome() to determine the next action.
         // Async side-effects (acknowledge, DLQ write) are executed below.
         let directive = handle_publish_outcome(
@@ -1587,16 +1603,18 @@ async fn worker_inner(
 
                 // v0.28.0: Write delivery receipts after confirmed sink publish
                 // AND a confirmed offset commit.
-                write_delivery_receipts(
-                    &db,
-                    &pipeline.name,
-                    &receipt_outbox_name,
-                    sink.name(),
-                    &tenant_label,
-                    &batch,
-                    &metrics,
-                )
-                .await;
+                if !is_replay {
+                    write_delivery_receipts(
+                        &db,
+                        &pipeline.name,
+                        &receipt_outbox_name,
+                        sink.name(),
+                        &tenant_label,
+                        &batch,
+                        &metrics,
+                    )
+                    .await;
+                }
             }
 
             WorkerDirective::BackoffMs(sleep_ms) => {

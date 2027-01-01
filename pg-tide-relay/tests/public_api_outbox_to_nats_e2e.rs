@@ -483,6 +483,7 @@ async fn crash_windows_with_real_jetstream() {
 
     let markers = tempfile::tempdir().unwrap();
     let mut previous = 0_i64;
+    let mut delivered = 0_u64;
     for (point, committed) in [
         ("after_poll_before_encode", false),
         ("after_encode_before_publish", false),
@@ -491,6 +492,13 @@ async fn crash_windows_with_real_jetstream() {
         ("after_offset_db_commit_before_cleanup", true),
         ("after_checkpoint_commit", true),
     ] {
+        let first_label = format!("{point}-first");
+        publish_business_event(&admin_url, &first_label, "order.created").await;
+        let first_id: i64 = client
+            .query_one("SELECT max(id) FROM tide.tide_outbox_messages", &[])
+            .await
+            .unwrap()
+            .get(0);
         publish_business_event(&admin_url, point, "order.created").await;
         let id: i64 = client
             .query_one("SELECT max(id) FROM tide.tide_outbox_messages", &[])
@@ -519,11 +527,20 @@ async fn crash_windows_with_real_jetstream() {
         assert_eq!(offset, if committed { id } else { previous }, "{point}");
         let restarted = RelayProcess::start(&admin_url, "e2e-a");
         assert_eq!(wait_for_offset(&client, id).await, id);
-        let events = receive(&js, "crash-observer", 1, Duration::from_secs(15)).await;
-        assert_eq!(events.len(), 1, "{point}");
-        let event: serde_json::Value = serde_json::from_slice(&events[0].payload).unwrap();
-        assert_eq!(event["payload"]["order_id"], point);
-        assert_eq!(event["dedup_key"], format!("outbox_orders:{id}:0"));
+        let events = receive(&js, "crash-observer", 2, Duration::from_secs(15)).await;
+        assert_eq!(events.len(), 2, "{point}");
+        for (message, expected_id, label) in [
+            (&events[0], first_id, first_label.as_str()),
+            (&events[1], id, point),
+        ] {
+            let event: serde_json::Value = serde_json::from_slice(&message.payload).unwrap();
+            assert_eq!(event["payload"]["order_id"], label);
+            assert_eq!(event["dedup_key"], format!("outbox_orders:{expected_id}:0"));
+        }
+        delivered += 2;
+        let mut stream = js.get_stream(STREAM).await.unwrap();
+        let stored = stream.info().await.unwrap().state.messages;
+        assert_eq!(stored, delivered, "{point}: exact stored count");
         restarted.stop().await;
         previous = id;
     }
@@ -531,31 +548,49 @@ async fn crash_windows_with_real_jetstream() {
     let ready = markers.path().join("during_replay");
     let resume = markers.path().join("resume");
     let bound = previous.to_string();
-    let mut replay = tokio::process::Command::new(std::env::var("PG_TIDE_E2E_RELAY_BIN").unwrap())
-        .args([
-            "--postgres-url",
-            &admin_url,
-            "--relay-group-id",
-            "e2e-a",
-            "replay",
-            "execute",
-            "--pipeline",
-            "orders-nats",
-            "--from-id",
-            &bound,
-            "--to-id",
-            &bound,
-            "--batch-size",
-            "1",
-        ])
-        .env("PG_TIDE_FAILPOINT", "during_replay")
-        .env("PG_TIDE_FAILPOINT_READY", &ready)
-        .env("PG_TIDE_FAILPOINT_CONTINUE", &resume)
-        .kill_on_drop(true)
-        .spawn()
-        .unwrap();
+    let start_replay = || {
+        tokio::process::Command::new(std::env::var("PG_TIDE_E2E_RELAY_BIN").unwrap())
+            .args([
+                "--postgres-url",
+                &admin_url,
+                "--relay-group-id",
+                "e2e-a",
+                "replay",
+                "execute",
+                "--pipeline",
+                "orders-nats",
+                "--from-id",
+                &bound,
+                "--to-id",
+                &bound,
+                "--batch-size",
+                "1",
+            ])
+            .env("PG_TIDE_FAILPOINT", "during_replay")
+            .env("PG_TIDE_FAILPOINT_READY", &ready)
+            .env("PG_TIDE_FAILPOINT_CONTINUE", &resume)
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap()
+    };
+    let mut interrupted = start_replay();
     tokio::time::timeout(Duration::from_secs(30), async {
-        while !ready.exists() {
+        while std::fs::read_to_string(&ready).unwrap_or_default().trim() != "during_replay" {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("interrupted replay did not reach the barrier");
+    interrupted.kill().await.expect("kill replay");
+    assert!(!interrupted.wait().await.unwrap().success());
+    assert_eq!(wait_for_offset(&client, previous).await, previous);
+    let mut stream = js.get_stream(STREAM).await.unwrap();
+    assert_eq!(stream.info().await.unwrap().state.messages, delivered);
+    std::fs::remove_file(&ready).unwrap();
+
+    let mut replay = start_replay();
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while std::fs::read_to_string(&ready).unwrap_or_default().trim() != "during_replay" {
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
     })
@@ -564,7 +599,7 @@ async fn crash_windows_with_real_jetstream() {
     let live = RelayProcess::start(&admin_url, "e2e-a");
     publish_business_event(&admin_url, "live", "order.created").await;
     let advanced = wait_for_offset(&client, previous + 1).await;
-    std::fs::write(resume, b"go").unwrap();
+    std::fs::write(&resume, b"go").unwrap();
     assert!(tokio::time::timeout(Duration::from_secs(30), replay.wait())
         .await
         .unwrap()
@@ -583,6 +618,12 @@ async fn crash_windows_with_real_jetstream() {
     assert_eq!(final_offset, advanced);
     let observed = receive(&js, "crash-observer", 1, Duration::from_secs(15)).await;
     assert_eq!(observed.len(), 1);
+    let event: serde_json::Value = serde_json::from_slice(&observed[0].payload).unwrap();
+    assert_eq!(event["payload"]["order_id"], "live");
+    assert_eq!(event["dedup_key"], format!("outbox_orders:{advanced}:0"));
+    delivered += 1;
+    let mut stream = js.get_stream(STREAM).await.unwrap();
+    assert_eq!(stream.info().await.unwrap().state.messages, delivered);
     previous = advanced;
 
     async fn barrier(path: &std::path::Path, name: &str) {

@@ -51,38 +51,88 @@ async fn test_replay_filters_messages_by_offset_range() {
 
 #[tokio::test]
 async fn test_replay_does_not_advance_consumer_offset() {
+    use pg_tide_relay::source::{outbox::OutboxPollerSource, Source};
+    use std::sync::Arc;
+
     let db = PgTideTestDb::start().await;
     db.setup_outbox("replay-outbox").await;
-    db.setup_consumer_group("replay-group", "replay-outbox")
-        .await;
-
-    // Publish 20 messages.
     let payloads: Vec<serde_json::Value> = (1..=20).map(|i| serde_json::json!({"n": i})).collect();
     db.publish_messages("replay-outbox", &payloads).await;
 
-    // Commit initial offset at message 10.
-    db.commit_offset("replay-group", "relay-0", 10).await;
-
-    // Simulate replay: read messages 5-10 without advancing offset.
-    // The offset should remain at 10 after replay.
-    let committed_before: i64 = db
+    let ids: Vec<i64> = db
         .client
-        .query_one(
-            "SELECT committed_offset FROM tide.tide_consumer_offsets
-             WHERE group_name = 'replay-group'",
+        .query(
+            "SELECT id FROM tide.tide_outbox_messages
+              WHERE outbox_name = 'replay-outbox' ORDER BY id",
             &[],
         )
         .await
-        .expect("select offset")
-        .get(0);
+        .expect("read actual outbox IDs")
+        .iter()
+        .map(|row| row.get(0))
+        .collect();
+    assert_eq!(ids.len(), 20);
 
-    // During replay, we do NOT commit a new offset.
-    // The committed offset remains unchanged.
-    let committed_after = committed_before; // No commit during replay.
-    assert_eq!(
-        committed_after, 10,
-        "replay must not advance consumer offset"
+    db.client
+        .execute(
+            "INSERT INTO tide.relay_consumer_offsets
+               (relay_group_id, pipeline_id, outbox_name, last_change_id, worker_id)
+             VALUES ('live-a', 'replay-pipeline', 'replay-outbox', $1, 'worker-a'),
+                    ('live-b', 'replay-pipeline', 'replay-outbox', $2, 'worker-b')",
+            &[&ids[1], &ids[19]],
+        )
+        .await
+        .expect("seed independent live checkpoints");
+
+    async fn offsets(client: &tokio_postgres::Client) -> Vec<(String, i64, String, String)> {
+        client
+            .query(
+                "SELECT relay_group_id, last_change_id, worker_id, updated_at::text
+                   FROM tide.relay_consumer_offsets
+                  WHERE pipeline_id = 'replay-pipeline' ORDER BY relay_group_id",
+                &[],
+            )
+            .await
+            .expect("read live checkpoints")
+            .iter()
+            .map(|row| (row.get(0), row.get(1), row.get(2), row.get(3)))
+            .collect()
+    }
+
+    let before = offsets(&db.client).await;
+    let url = format!(
+        "host=127.0.0.1 port={} user=postgres password=postgres dbname=postgres",
+        db.host_port
     );
+    let (client, connection) = tokio_postgres::connect(&url, tokio_postgres::NoTls)
+        .await
+        .expect("connect replay source");
+    tokio::spawn(async move { connection.await.expect("replay connection") });
+    let mut source = OutboxPollerSource::new_simple_native(
+        Arc::new(client),
+        "replay-outbox",
+        "replay.created",
+        "live-a",
+        "replay-pipeline",
+    )
+    .await
+    .expect("construct source");
+    source.configure_replay(ids[4]).expect("configure replay");
+    for expected in ids[4..8].chunks(2) {
+        let messages = source.poll(2).await.expect("poll replay");
+        assert_eq!(
+            messages
+                .iter()
+                .map(|msg| msg.outbox_id.unwrap())
+                .collect::<Vec<_>>(),
+            expected.to_vec()
+        );
+        source
+            .acknowledge(messages.last().unwrap())
+            .await
+            .expect("advance replay cursor");
+    }
+    assert_eq!(offsets(&db.client).await, before);
 }
 
 #[tokio::test]
