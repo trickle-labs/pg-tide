@@ -532,6 +532,7 @@ check-migrations:
 # v0.51.0 lifecycle contract and bounded pull-request checks.
 check-lifecycle-contract:
     python3 scripts/check_lifecycle_contract.py
+    python3 scripts/test_claim_check_reader_gate.py
 
 test-lifecycle-adjacent:
     just check-lifecycle-contract

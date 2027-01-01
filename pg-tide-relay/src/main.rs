@@ -102,6 +102,15 @@ fn exit_with_diagnostic(
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
+    // Like --version, this is an offline build probe. Never read config,
+    // connect to PostgreSQL, or start a worker to answer it.
+    if cli.claim_check_reader_protocol {
+        println!(
+            "{}",
+            pg_tide_relay::source::outbox::CLAIM_CHECK_READER_PROTOCOL
+        );
+        return Ok(());
+    }
 
     // Load config from file if provided, then overlay CLI args.
     let mut cfg = if let Some(ref config_path) = cli.config {

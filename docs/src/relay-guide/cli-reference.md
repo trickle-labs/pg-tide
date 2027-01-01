@@ -28,3 +28,9 @@ Global options include `--postgres-url`, `--postgres-url-file`, `--config`,
 `--output`, `--log-level`, and `--log-format`. `run` also supports
 `--self-test`; it checks the installed extension against the embedded lifecycle
 compatibility policy before reporting readiness.
+
+`pg-tide --claim-check-reader-protocol` prints the build's integer
+claim-check reader protocol and exits before configuration or database
+access. It is an offline capability probe, not a readiness or authorization
+check. See [version compatibility](../reference/version-compatibility.md)
+for deployment inventory and quiescence requirements.

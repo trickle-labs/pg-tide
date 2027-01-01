@@ -77,3 +77,59 @@ reclaimed; actual heap space recovery depends on PostgreSQL vacuum. There
 is no automatic cleanup schedule. Restore the full database including large
 objects, comments, registry data and role ownership; do not adopt legacy
 objects based on payload references.
+
+### Claim-check reader protocol (verification candidate)
+
+Normal extension/relay version compatibility is necessary for delivery, but it
+does not establish online claim-check reclamation safety. Earlier builds with
+the same 0.54.2 package version may select outbox rows and release the relation
+lock before fetching the large-object bytes. An already-running older process
+is not excluded by a startup version check.
+
+The synchronized and cancellation-safe relay build exposes the independent
+reader protocol through an offline probe:
+
+```text
+pg-tide --claim-check-reader-protocol
+1
+```
+
+The probe exits before reading configuration or connecting to PostgreSQL.
+An absent probe, missing/unknown protocol, or an earlier build without
+reviewed artifact evidence is incompatible for the reader-inventory check.
+A package version or mutable container tag alone is not evidence. Record
+the SHA-256 of the actual deployed executable (or immutable image artifact
+containing it), verify the artifact's provenance and probe output, and retain
+an independently reviewed allowlist of digests. Do not run unidentified
+executables to obtain evidence.
+
+The offline preflight accepts two operator-controlled JSON documents. The
+approval document has schema version 1 and an `artifacts` array of reviewed
+`{"sha256": "<64 lowercase hex digits>", "protocol": 1}` objects. The
+deployment inventory has schema version 1, `complete: true`, and a nonempty
+`readers` array; each record has `id`, `kind` (`live` or `replay`),
+`sha256` and `protocol`. Include every existing and restartable reader path,
+including dormant replay jobs, failover replicas, old deployment revisions
+that can restart, and rollback configurations. External and unknown reader
+types are rejected. A partial inventory must not be marked complete.
+
+```bash
+python3 scripts/check_claim_check_reader_gate.py \
+  --inventory reader-inventory.json --approved-artifacts reviewed-artifacts.json
+```
+
+A zero exit status means only that the supplied inventory passes the
+versioned artifact compatibility preflight. A nonzero exit status rejects
+legacy, mixed, unknown, malformed, unreviewed or incomplete evidence.
+Even a passing inventory always reports `online_reclamation_allowed: false`,
+`automatic_reclamation_allowed: false` and `maintenance_mode: quiesced-only`.
+This is not authorization, discovery of active sessions, artifact attestation,
+or a database-enforced reader admission gate.
+
+Before any online enablement, implement and independently verify a
+database-enforced admission boundary that excludes old/unregistered readers
+and prevents old builds from rejoining, including connection and credential
+rotation, session drain, replay authorization and rollback control. Test
+actual old/current binaries in a disposable deployment. Until then, stop all
+publishers, readers and independent large-object access for destructive
+reclamation. No automatic reclamation is enabled.

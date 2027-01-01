@@ -8,6 +8,11 @@ use tokio_postgres::Client;
 use crate::envelope::{AckToken, OutboxBatch, RelayMessage};
 use crate::error::RelayError;
 
+/// Version 1 identifies readers that retain the outbox fence through decode
+/// and queue rollback on cancellation. Package semver alone cannot distinguish
+/// earlier builds that do not implement this protocol.
+pub const CLAIM_CHECK_READER_PROTOCOL: u32 = 1;
+
 /// Return the advisory-lock namespace shared by publishers, pollers, and
 /// maintenance operations for one logical outbox.
 pub fn outbox_fence_lock_key(outbox_name: &str) -> String {
