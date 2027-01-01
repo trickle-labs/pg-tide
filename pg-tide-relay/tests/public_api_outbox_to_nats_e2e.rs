@@ -927,3 +927,168 @@ async fn crash_windows_with_real_jetstream() {
     let mut stream = js.get_stream(STREAM).await.unwrap();
     assert_eq!(stream.info().await.unwrap().state.messages, delivered + 1);
 }
+
+/// Exercise the installed extension and the actual relay source with distinct
+/// PostgreSQL sessions. The catalog lock pauses lo_get itself, not a model of
+/// the reader; no messages are delivered or acknowledged while it is blocked.
+#[tokio::test]
+#[ignore = "requires installed PostgreSQL 18 extension"]
+async fn claim_check_reader_fences_maintenance_until_decode() {
+    use pg_tide_relay::source::{outbox::OutboxPollerSource, Source};
+    use std::sync::Arc;
+    use tokio_postgres::error::SqlState;
+
+    let url = std::env::var(E2E_ENV).expect("installed extension database URL");
+    let observer = connect(&url).await;
+    observer
+        .batch_execute(
+            "DROP EXTENSION IF EXISTS pg_tide CASCADE; CREATE EXTENSION pg_tide;
+             SELECT tide.outbox_create_if_not_exists('reader-sync', 24, 10000, 'none');
+             SELECT tide.create_consumer_group('cc-reader-a', 'reader-sync', 'earliest', false);
+             SELECT tide.create_consumer_group('cc-reader-b', 'reader-sync', 'earliest', false);
+             SELECT tide.create_consumer_group('cc-reader-expired', 'reader-sync', 'earliest', false);",
+        )
+        .await
+        .unwrap();
+    let payload = serde_json::json!({"reader": "protected"});
+    observer
+        .execute(
+            "SELECT tide.outbox_publish_large('reader-sync', $1::jsonb, '', 0)",
+            &[&payload],
+        )
+        .await
+        .unwrap();
+    let id: i64 = observer
+        .query_one(
+            "SELECT id FROM tide.tide_outbox_messages WHERE outbox_name = 'reader-sync'",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+
+    for (name, group, replay, visibility) in [
+        ("live", None, false, 30),
+        ("replay", None, true, 30),
+        ("group-a", Some("cc-reader-a"), false, 30),
+        ("group-b", Some("cc-reader-b"), false, 30),
+        ("expired", Some("cc-reader-expired"), false, 1),
+        ("retry", Some("cc-reader-expired"), false, 30),
+    ] {
+        let reader = Arc::new(connect(&url).await);
+        let pid: i32 = reader
+            .query_one("SELECT pg_backend_pid()", &[])
+            .await
+            .unwrap()
+            .get(0);
+        let mut source = if let Some(group) = group {
+            OutboxPollerSource::new_consumer_group(
+                reader,
+                "reader-sync",
+                "reader.sync",
+                name,
+                name,
+                group,
+                name,
+                visibility,
+            )
+            .await
+            .unwrap()
+        } else {
+            OutboxPollerSource::new_simple_native(reader, "reader-sync", "reader.sync", name, name)
+                .await
+                .unwrap()
+        };
+        if replay {
+            source.configure_replay(id).unwrap();
+        }
+
+        let mut holder = connect(&url).await;
+        let pause = holder.transaction().await.unwrap();
+        pause
+            .batch_execute("LOCK TABLE pg_catalog.pg_largeobject IN ACCESS EXCLUSIVE MODE")
+            .await
+            .unwrap();
+        let poll = tokio::spawn(async move {
+            let result = source.poll(1).await;
+            (source, result)
+        });
+
+        tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                let waiting: bool = observer
+                    .query_one(
+                        "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+                         WHERE pid = $1 AND wait_event_type = 'Lock'
+                           AND query LIKE 'SELECT lo_get%')",
+                        &[&pid],
+                    )
+                    .await
+                    .unwrap()
+                    .get(0);
+                if waiting {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("reader did not reach the large-object read barrier");
+
+        let error = observer
+            .query_one("SELECT tide.claim_check_reclaim()", &[])
+            .await
+            .expect_err("maintenance must not acquire its lock while decoding");
+        assert_eq!(error.code(), Some(&SqlState::LOCK_NOT_AVAILABLE), "{name}");
+        if name == "expired" {
+            // The lease exists before lo_get begins, so waiting longer than
+            // its visibility interval guarantees expiration before decode.
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+        }
+        pause.rollback().await.unwrap();
+
+        let (mut source, result) = tokio::time::timeout(Duration::from_secs(15), poll)
+            .await
+            .expect("reader did not finish after releasing the barrier")
+            .unwrap();
+        let report: serde_json::Value = observer
+            .query_one("SELECT tide.claim_check_reclaim()", &[])
+            .await
+            .expect("reader transaction must release its locks before returning")
+            .get(0);
+        assert_eq!(report["referenced"], 1, "{name}");
+        assert_eq!(report["reclaimed"], 0, "{name}");
+
+        if name == "expired" {
+            assert!(result
+                .unwrap_err()
+                .to_string()
+                .contains("consumer lease expired during claim-check read"));
+            let state = observer
+                .query_one(
+                    "SELECT
+                        (SELECT count(*) FROM tide.tide_consumer_leases
+                         WHERE group_name = 'cc-reader-expired'),
+                        (SELECT count(*) FROM tide.tide_consumer_offsets
+                         WHERE group_name = 'cc-reader-expired')",
+                    &[],
+                )
+                .await
+                .unwrap();
+            assert_eq!(state.get::<_, i64>(0), 0);
+            assert_eq!(state.get::<_, i64>(1), 0);
+        } else {
+            let messages = result.unwrap();
+            assert_eq!(messages.len(), 1, "{name}");
+            assert_eq!(messages[0].payload, payload, "{name}");
+            assert_eq!(
+                messages[0].dedup_key,
+                format!("outbox_reader-sync:{id}:0"),
+                "{name}"
+            );
+            if group.is_some() {
+                source.acknowledge(&messages[0]).await.unwrap();
+            }
+        }
+    }
+}
