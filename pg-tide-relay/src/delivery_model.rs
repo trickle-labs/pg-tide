@@ -298,10 +298,12 @@ mod tests {
                 pending = transition(pending, DeliveryEvent::SinkAccepted).unwrap();
             }
             for frontier in [checkpoint.saturating_sub(delta), checkpoint + delta] {
-                prop_assert!(transition(
+                let rejected = transition(
                     pending.clone(),
-                    DeliveryEvent::SinkAcknowledged { frontier }
-                ).is_err());
+                    DeliveryEvent::SinkAcknowledged { frontier },
+                )
+                .is_err();
+                prop_assert!(rejected, "mismatched acknowledgement was accepted");
             }
             prop_assert!(transition(pending.clone(), DeliveryEvent::CheckpointCommitted).is_err());
             prop_assert!(transition(pending, DeliveryEvent::CleanupAllowed).is_err());
