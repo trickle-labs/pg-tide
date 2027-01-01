@@ -95,6 +95,40 @@ It does not discover unknown sessions or prevent older binaries from joining;
 database-enforced admission and an actual mixed-binary deployment regression
 remain required.
 
+## Database reader admission candidate
+
+The isolated installed-extension regression additionally installs
+`reader-admission-candidate.sql` in a separate disposable database (not in
+the extension migration chain). Its protocol-v2 SQL entry points use a
+dedicated, non-login admission role and restricted deployment login roles.
+They materialize canonical row payloads, including registered claim-check
+bytes, inside the same database transaction. They do not expose a general
+privileged large-object accessor. Registry owner/marker checks reject
+unregistered or mismatched references. The legacy raw table/large-object
+and group polling interfaces are not granted to candidate readers. Group
+lease consumer IDs are scoped to the authenticated login.
+
+The regression creates distinct login sessions, demonstrates the old raw
+read path, explicitly disables the old login and drains its existing test
+session, and exercises the new SQL role. It checks denial of legacy/raw
+access, unknown readers, direct object access, extra role memberships,
+foreign lease acknowledgement, direct object grants, mismatched markers,
+unregistered object references, maintenance contention during server-side LO
+materialization, and rollback of an unsuccessful group read. It also confirms maintenance is
+still dry-run by default.
+
+This is a global trusted reader role, **not** tenant-specific authorization:
+the ownership registry lacks original-outbox authorization metadata.
+Existing unowned claim-checks deliberately fail closed and require a
+separate upgrade/retention strategy. A real deployment must remove legacy
+credentials and drain all old sessions, verify the full privilege graph and
+external readers, and prevent old credentials being restored. No login
+role is created or disabled on real databases by this candidate. The
+current relay still uses the legacy interface; packaging and routing it
+through these SQL APIs, mixed-binary deployment tests, and independent
+review are outstanding. Passing the fixture does not authorize online or
+automatic reclamation.
+
 Remaining gates before production integration:
 - Hosted test results, including #93 real sink crash/replay evidence.
 - An independently reviewed cross-reader synchronization design, including

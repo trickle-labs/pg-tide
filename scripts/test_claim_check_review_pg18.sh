@@ -79,3 +79,6 @@ for db in source_db restored_db fresh_db; do
     fi
 done
 echo "Claim-check migration: upgrade, fresh install, logical restore, ACL, transaction rollback, restart, exact survivors passed"
+
+# Candidate admission is tested on a separate database in this private cluster.
+source "$root/tests/claim-check/reader-admission-regression.sh"
