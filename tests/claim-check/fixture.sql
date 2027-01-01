@@ -1,4 +1,4 @@
--- Run against the installed extension after version 0.54.2 is installed.
+-- Run against the installed extension after version 0.54.2 or later is installed.
 SELECT tide.outbox_create_if_not_exists('cc-review', 24, 10000, 'none');
 SELECT tide.create_consumer_group('cc-first', 'cc-review', 'earliest', false);
 SELECT tide.create_consumer_group('cc-second', 'cc-review', 'earliest', false);

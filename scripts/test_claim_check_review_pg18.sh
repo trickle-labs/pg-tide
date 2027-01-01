@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Versioned regression, isolated PostgreSQL 18 instance. Never accept a database URL.
+# Versioned ownership and admission regressions, isolated PostgreSQL 18 instance. Never accept a database URL.
 set -euo pipefail
 export PATH="/usr/lib/postgresql/18/bin:$PATH"
 [[ $(id -u) != 0 && $(postgres --version) == *" 18."* ]]
@@ -25,12 +25,32 @@ sql source_db -c "CREATE EXTENSION pg_tide VERSION '0.54.1'"
 # Legacy object created before upgrade must never be adopted.
 sql source_db -c "SELECT tide.outbox_create_if_not_exists('cc-legacy', 24, 10000, 'none'); SELECT tide.outbox_publish_large('cc-legacy', '{\"legacy\":true}', '', 0)"
 sql source_db -c "ALTER EXTENSION pg_tide UPDATE TO '0.54.2'"
+# Installing or updating must work before deployment roles are provisioned.
+[[ $(sql source_db -c "SELECT to_regrole('tide_claim_check_reader_v2') IS NULL") == t ]]
+sql source_db -c "BEGIN; ALTER EXTENSION pg_tide UPDATE TO '0.54.3'; ROLLBACK;"
+[[ $(sql source_db -c "SELECT extversion = '0.54.2' AND to_regprocedure('tide.claim_check_read_batch_v2(text,bigint,integer)') IS NULL FROM pg_extension WHERE extname='pg_tide'") == t ]]
+sql source_db -c "ALTER EXTENSION pg_tide UPDATE TO '0.54.3'"
 createdb fresh_db
-sql fresh_db -c "CREATE EXTENSION pg_tide VERSION '0.54.2'"
+sql fresh_db -c "CREATE EXTENSION pg_tide VERSION '0.54.3'"
 for db in source_db fresh_db; do
-    [[ $(sql "$db" -c "SELECT extversion FROM pg_extension WHERE extname='pg_tide'") == 0.54.2 ]]
+    [[ $(sql "$db" -c "SELECT extversion FROM pg_extension WHERE extname='pg_tide'") == 0.54.3 ]]
     [[ $(sql "$db" -c "SELECT 'tide.claim_check_owned_objects'::regclass::oid = ANY(extconfig) FROM pg_extension WHERE extname='pg_tide'") == t ]]
     [[ $(sql "$db" -c "SELECT count(*) FROM tide.claim_check_owned_objects") == 0 ]]
+    [[ $(sql "$db" -c "SELECT to_regrole('tide_claim_check_reader_v2') IS NULL") == t ]]
+    # All five functions are packaged extension members, not ad-hoc test SQL.
+    [[ $(sql "$db" -c "SELECT count(*) FROM pg_depend d
+        JOIN pg_extension e ON d.refobjid=e.oid AND d.refclassid='pg_extension'::regclass
+        JOIN pg_proc p ON d.objid=p.oid AND d.classid='pg_proc'::regclass
+        WHERE d.deptype='e' AND e.extname='pg_tide'
+          AND p.pronamespace='tide'::regnamespace AND p.proname IN
+          ('claim_check_reader_require_v2','claim_check_materialize_v2',
+           'claim_check_read_batch_v2','claim_check_poll_group_v2','claim_check_ack_group_v2')") == 5 ]]
+    [[ $(sql "$db" -c "SELECT count(*) FROM pg_proc p
+        CROSS JOIN LATERAL aclexplode(coalesce(p.proacl,acldefault('f',p.proowner))) a
+        WHERE p.pronamespace='tide'::regnamespace AND p.proname IN
+          ('claim_check_reader_require_v2','claim_check_materialize_v2',
+           'claim_check_read_batch_v2','claim_check_poll_group_v2','claim_check_ack_group_v2')
+          AND a.grantee <> p.proowner") == 0 ]]
     # Positive controls ensure these are the actual application roles, not empty placeholders.
     [[ $(sql "$db" -c "SELECT has_schema_privilege('tide_publisher','tide','USAGE') AND has_schema_privilege('tide_relay','tide','USAGE') AND has_function_privilege('tide_publisher','tide.outbox_publish_large(text,jsonb,text,integer)','EXECUTE')") == t ]]
     [[ $(sql "$db" -c "SELECT NOT has_table_privilege('tide_publisher','tide.claim_check_owned_objects','INSERT') AND NOT has_function_privilege('tide_publisher','tide.claim_check_reclaim(oid,integer,boolean,boolean)','EXECUTE') AND NOT has_function_privilege('tide_relay','tide.claim_check_reclaim(oid,integer,boolean,boolean)','EXECUTE')") == t ]]
@@ -46,6 +66,7 @@ createdb restored_db
 pg_restore --exit-on-error --dbname=restored_db "$work/logical.dump"
 # The restore must recover extension-owned state without reapplying SQL.
 [[ $(sql restored_db -c "SELECT count(*) FROM tide.claim_check_owned_objects") == 1 ]]
+[[ $(sql restored_db -c "SELECT to_regprocedure('tide.claim_check_read_batch_v2(text,bigint,integer)') IS NOT NULL AND to_regrole('tide_claim_check_reader_v2') IS NULL") == t ]]
 # Crash with a reclamation transaction open. Wait until the backend has
 # executed reclamation and reached its sleep, rather than racing a timer.
 PGAPPNAME=tide-cc-precommit sql source_db -c 'BEGIN; SELECT tide.claim_check_reclaim(0,1,false,true); SELECT pg_sleep(60); COMMIT;' >"$work/precommit.log" 2>&1 &
@@ -80,5 +101,5 @@ for db in source_db restored_db fresh_db; do
 done
 echo "Claim-check migration: upgrade, fresh install, logical restore, ACL, transaction rollback, restart, exact survivors passed"
 
-# Candidate admission is tested on a separate database in this private cluster.
+# Versioned admission is tested on a separate upgraded database in this private cluster.
 source "$root/tests/claim-check/reader-admission-regression.sh"

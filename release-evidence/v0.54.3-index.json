@@ -1,0 +1,18 @@
+{
+  "schema_version": 1,
+  "release": "v0.54.3",
+  "status": "pending",
+  "candidate": {
+    "commit": null,
+    "artifact_digests": [],
+    "image_digests": []
+  },
+  "open_blockers": [
+    "#94 versioned reader admission requires installed PG18 upgrade/restore, real mixed-binary and relay integration evidence, and independent review"
+  ],
+  "release_manager": {
+    "status": "required",
+    "approved_by": null,
+    "approved_at": null
+  }
+}

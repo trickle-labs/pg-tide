@@ -1,6 +1,6 @@
 # Version compatibility
 
-The v0.54.2 lifecycle policy is the machine-readable source of truth:
+The v0.54.3 lifecycle policy is the machine-readable source of truth:
 [`lifecycle-compatibility-v1.json`](../../../schemas/lifecycle-compatibility-v1.json).
 The checker compares this matrix with packaged migrations, required tests,
 release controls, examples, evidence, and this page.
@@ -10,6 +10,9 @@ release controls, examples, evidence, and this page.
 <!-- BEGIN LIFECYCLE MATRIX -->
 | Extension | Relay | Status | Required test |
 |---|---|---|---|
+| 0.54.3 | 0.54.3 | supported | `lifecycle-compatibility-pr` |
+| 0.54.3 | 0.54.2 | rejected | `lifecycle-compatibility-pr` |
+| 0.54.2 | 0.54.3 | rejected | `lifecycle-compatibility-pr` |
 | 0.54.2 | 0.54.2 | supported | `lifecycle-compatibility-pr` |
 | 0.54.2 | 0.54.1 | rejected | `lifecycle-compatibility-pr` |
 | 0.54.1 | 0.54.2 | rejected | `lifecycle-compatibility-pr` |
@@ -133,3 +136,18 @@ rotation, session drain, replay authorization and rollback control. Test
 actual old/current binaries in a disposable deployment. Until then, stop all
 publishers, readers and independent large-object access for destructive
 reclamation. No automatic reclamation is enabled.
+
+### Patch upgrade from 0.54.2 (reader admission foundation)
+
+Stop publishers, relays and replay, take a verified backup, and install
+matching 0.54.3 packages before running
+`ALTER EXTENSION pg_tide UPDATE TO '0.54.3';`. Retry on a pre-commit failure;
+after commit restore the pre-upgrade database and matching binaries if
+rollback is needed. There is no down migration. The new reader API objects
+are extension-owned, and installation neither creates cluster roles nor
+grants access to the protocol-v2 admission role. Existing ownership records
+and legacy reader grants are unchanged. The new relay version still uses the
+legacy reader interface; it does not activate database admission. Keep the
+role unprovisioned for production until reviewed relay wiring and deployment
+verification are complete. The maintenance API remains explicitly invoked,
+quiesced-only, dry-run by default. Automatic reclamation remains disabled.
