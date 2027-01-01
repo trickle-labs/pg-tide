@@ -313,6 +313,12 @@ pgrx::extension_sql_file!(
     requires = ["pg_tide_m_0_53"]
 );
 
+pgrx::extension_sql_file!(
+    "../../sql/pg_tide--0.54.0--0.54.1.sql",
+    name = "pg_tide_m_0_54_1",
+    requires = ["pg_tide_m_0_54"]
+);
+
 /// Extension initialization — runs once when the extension is loaded.
 #[pg_guard]
 extern "C-unwind" fn _PG_init() {
@@ -337,5 +343,76 @@ pub mod pg_test {
     pub fn setup(_options: Vec<&str>) {}
     pub fn postgresql_conf_options() -> Vec<&'static str> {
         vec![]
+    }
+}
+
+#[cfg(any(test, feature = "pg_test"))]
+#[pgrx::pg_schema]
+mod patch_tests {
+    use pgrx::prelude::*;
+
+    #[pg_test]
+    fn conversion_creates_range_and_default_in_tide() {
+        Spi::run("SELECT tide.admin_convert_outbox_storage(10000, 2, true)").unwrap();
+        let valid = Spi::get_one::<bool>(
+            "SELECT count(*) >= 2 AND bool_and(n.nspname = 'tide')
+                    AND bool_or(pg_get_expr(c.relpartbound, c.oid) = 'DEFAULT')
+               FROM pg_inherits i JOIN pg_class c ON c.oid = i.inhrelid
+               JOIN pg_namespace n ON n.oid = c.relnamespace
+              WHERE i.inhparent = 'tide.tide_outbox_messages'::regclass",
+        )
+        .unwrap();
+        assert_eq!(valid, Some(true));
+    }
+
+    #[pg_test]
+    fn dlq_request_is_idempotent_and_preserves_history() {
+        Spi::run(
+            "INSERT INTO tide.relay_dlq
+             (relay_mode,pipeline_name,source_name,sink_name,dedup_key,payload,error_message,error_kind,retry_envelope)
+             VALUES ('forward','patch','outbox','nats','key','{}','reason','sink_permanent','{}')",
+        )
+        .unwrap();
+        for _ in 0..2 {
+            Spi::run("SELECT tide.dlq_requeue('patch', 'key')").unwrap();
+        }
+        let requested = Spi::get_one::<i64>(
+            "SELECT count(*) FROM tide.relay_dlq WHERE pipeline_name='patch'
+             AND NOT resolved AND retry_requested_at IS NOT NULL AND error_message='reason'",
+        )
+        .unwrap();
+        assert_eq!(requested, Some(1));
+        Spi::run("SELECT tide.dlq_resolve('patch', 'key')").unwrap();
+        let resolved = Spi::get_one::<bool>(
+            "SELECT resolved AND resolved_at IS NOT NULL AND retry_requested_at IS NULL
+             FROM tide.relay_dlq WHERE pipeline_name='patch'",
+        )
+        .unwrap();
+        assert_eq!(resolved, Some(true));
+    }
+
+    #[pg_test]
+    fn group_excludes_competing_consumer_until_expiry() {
+        Spi::run(
+            "INSERT INTO tide.tide_outbox_config(outbox_name) VALUES ('lease-test');
+             INSERT INTO tide.tide_consumer_groups(group_name,outbox_name) VALUES ('grp','lease-test');
+             INSERT INTO tide.tide_outbox_messages(outbox_name,payload) VALUES ('lease-test','{}')",
+        )
+        .unwrap();
+        let id = Spi::get_one::<i64>("SELECT outbox_id FROM tide.poll_outbox('grp','a',1,60)")
+            .unwrap()
+            .unwrap();
+        let other = Spi::get_one::<i64>("SELECT count(*) FROM tide.poll_outbox('grp','b',1,60)")
+            .unwrap();
+        assert_eq!(other, Some(0));
+        Spi::run("UPDATE tide.tide_consumer_leases SET expires_at = now() WHERE group_name='grp'")
+            .unwrap();
+        let again = Spi::get_one::<i64>("SELECT outbox_id FROM tide.poll_outbox('grp','b',1,60)")
+            .unwrap();
+        assert_eq!(again, Some(id));
+        Spi::run(&format!("SELECT tide.ack_outbox_lease('grp','b',{id})")).unwrap();
+        let remaining = Spi::get_one::<i64>("SELECT count(*) FROM tide.poll_outbox('grp','a',1,60)")
+            .unwrap();
+        assert_eq!(remaining, Some(0));
     }
 }

@@ -79,13 +79,24 @@ impl DlqEntry {
 /// connection or row failure roll back every insert, while `ON CONFLICT DO
 /// NOTHING` keeps retries idempotent.
 pub async fn insert_batch(db: &Arc<Client>, entries: &[DlqEntry]) -> Result<(), RelayError> {
+    insert_with_envelopes(db, entries, &[]).await
+}
+
+pub(crate) async fn insert_with_envelopes(
+    db: &Arc<Client>,
+    entries: &[DlqEntry],
+    messages: &[RelayMessage],
+) -> Result<(), RelayError> {
+    if !messages.is_empty() && entries.len() != messages.len() {
+        return Err(RelayError::other("DLQ envelope count mismatch"));
+    }
     if entries.is_empty() {
         return Ok(());
     }
 
     db.batch_execute("BEGIN").await?;
-    for entry in entries {
-        if let Err(error) = insert_one(db, entry).await {
+    for (index, entry) in entries.iter().enumerate() {
+        if let Err(error) = persist_entry(db, entry, messages.get(index)).await {
             if let Err(rollback_error) = db.batch_execute("ROLLBACK").await {
                 return Err(RelayError::other(format!(
                     "DLQ insert failed: {error}; rollback failed: {rollback_error}"
@@ -94,16 +105,29 @@ pub async fn insert_batch(db: &Arc<Client>, entries: &[DlqEntry]) -> Result<(), 
             return Err(error);
         }
     }
+    if let Err(error) = crate::test_failpoint!("during_dlq_write", &entries[0].pipeline_name) {
+        db.batch_execute("ROLLBACK").await?;
+        return Err(error);
+    }
     db.batch_execute("COMMIT").await.map_err(RelayError::from)
 }
 
 /// Insert a single DLQ entry.
 pub async fn insert_one(db: &Arc<Client>, entry: &DlqEntry) -> Result<(), RelayError> {
+    persist_entry(db, entry, None).await
+}
+
+async fn persist_entry(
+    db: &Arc<Client>,
+    entry: &DlqEntry,
+    message: Option<&RelayMessage>,
+) -> Result<(), RelayError> {
+    let envelope = message.map(serde_json::to_value).transpose()?;
     db.execute(
         "INSERT INTO tide.relay_dlq
                (relay_mode, pipeline_name, source_name, sink_name,
-                dedup_key, subject, payload, error_message, error_kind)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+                dedup_key, subject, payload, error_message, error_kind, retry_envelope)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
          ON CONFLICT DO NOTHING",
         &[
             &entry.relay_mode,
@@ -115,6 +139,7 @@ pub async fn insert_one(db: &Arc<Client>, entry: &DlqEntry) -> Result<(), RelayE
             &entry.payload,
             &entry.error_message,
             &entry.error_kind.as_str(),
+            &envelope,
         ],
     )
     .await?;
