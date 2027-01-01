@@ -1,0 +1,18 @@
+{
+  "schema_version": 1,
+  "release": "v0.54.1",
+  "status": "pending",
+  "candidate": {
+    "commit": null,
+    "artifact_digests": [],
+    "image_digests": []
+  },
+  "open_blockers": [
+    "A8 fixes require installed PG18 verification, candidate evidence and independent review"
+  ],
+  "release_manager": {
+    "status": "required",
+    "approved_by": null,
+    "approved_at": null
+  }
+}

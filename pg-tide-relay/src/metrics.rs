@@ -51,6 +51,7 @@ pub const METRIC_PIPELINE_LAST_ERROR: &str = "pg_tide_relay_pipeline_last_error_
 
 /// Shared relay metrics.
 pub struct RelayMetrics {
+    heartbeats: std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>,
     pub messages_published: IntCounterVec,
     pub messages_consumed: IntCounterVec,
     pub publish_errors: IntCounterVec,
@@ -421,6 +422,7 @@ impl RelayMetrics {
             dlq_depth,
             status_refresh,
             status_refresh_errors,
+            heartbeats: Default::default(),
             pipeline_heartbeat_age,
             pipeline_last_success,
             pipeline_last_error,
@@ -428,7 +430,25 @@ impl RelayMetrics {
         }))
     }
 
+    pub(crate) fn heartbeat(&self, name: &str) {
+        self.heartbeats.lock().unwrap().insert(name.into(), std::time::Instant::now());
+    }
+
+    pub(crate) fn forget_worker(&self, name: &str, tenant: &str) {
+        self.heartbeats.lock().unwrap().remove(name);
+        let _ = self.pipeline_heartbeat_age.remove_label_values(&[name]);
+        let _ = self.dlq_depth.remove_label_values(&[name]);
+        let _ = self.consumer_lag.remove_label_values(&[name, tenant]);
+        for state in ["none", "retrying"] {
+            let _ = self.retry_state.remove_label_values(&[name, state]);
+        }
+    }
+
     pub fn render(&self) -> Result<String, prometheus::Error> {
+        for (name, stamp) in self.heartbeats.lock().unwrap().iter() {
+            self.pipeline_heartbeat_age.with_label_values(&[name])
+                .set(stamp.elapsed().as_secs() as i64);
+        }
         let encoder = TextEncoder::new();
         let metric_families = self.registry.gather();
         let mut buffer = String::new();
@@ -674,4 +694,16 @@ mod tests {
         assert!(h.is_live());
         assert!(!h.is_ready());
     }
+}
+
+#[test]
+fn heartbeat_ages_between_scrapes_and_disappears_on_release() {
+    let metrics = RelayMetrics::new().unwrap();
+    metrics.heartbeats.lock().unwrap().insert(
+        "fixture".into(), std::time::Instant::now() - std::time::Duration::from_secs(40),
+    );
+    metrics.render().unwrap();
+    assert!(metrics.pipeline_heartbeat_age.with_label_values(&["fixture"]).get() >= 40);
+    metrics.forget_worker("fixture", "default");
+    assert!(!metrics.render().unwrap().contains("fixture"));
 }

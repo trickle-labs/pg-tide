@@ -196,7 +196,7 @@ impl super::Source for OutboxPollerSource {
             if let Some(group) = &self.consumer_group {
                 self.db
                     .execute(
-                        "SELECT tide.commit_offset($1, $2, $3)",
+                        "SELECT tide.ack_outbox_lease($1, $2, $3)",
                         &[&group.group_name, &group.consumer_id, offset],
                     )
                     .await?;
@@ -294,6 +294,18 @@ async fn poll_consumer_group(
             "acquire outbox fence failed: {error}"
         )));
     }
+    let group_matches = db
+        .query_opt(
+            "SELECT 1 FROM tide.tide_consumer_groups
+             WHERE group_name = $1 AND outbox_name = $2",
+            &[&group.group_name, &outbox_name],
+        )
+        .await;
+    if !matches!(group_matches, Ok(Some(_))) {
+        let _ = db.batch_execute("ROLLBACK").await;
+        let _ = group_matches?;
+        return Err(RelayError::other("consumer group does not match outbox"));
+    }
     let rows = match db
         .query(
             "SELECT * FROM tide.poll_outbox($1, $2, $3, $4)",
@@ -332,6 +344,8 @@ async fn poll_consumer_group(
         let mut batch_messages = batch.into_messages(&logical_name, subject_template);
         for message in &mut batch_messages {
             message.outbox_name = Some(outbox_name.to_string());
+            message.headers = row.get("headers");
+            message.created_at = row.get("created_at");
         }
         if let Some(last) = batch_messages.last_mut() {
             last.ack_token = AckToken::OutboxOffset(id);
