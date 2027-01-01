@@ -158,8 +158,13 @@ activated by installation.
 ## Independent verification checkpoint — v0.54.4
 
 Starting main: `875d19539d3cecca5234fb6ee90bce17cefa291c`. Issue #94 remains
-open. The Extension clean room run passed 56 tests with no skips, and Security
-passed all seven jobs on this exact SHA. Main CI, Lifecycle and Documentation
+open. Two Extension clean room runs passed 56 tests with no skips on this exact
+SHA ([first](https://github.com/trickle-labs/pg-tide/actions/runs/53204824378),
+[rerun](https://github.com/trickle-labs/pg-tide/actions/runs/53212919654)). Both
+artifact records say `environment.dirty=true`; neither records changed paths.
+The test results are green, but these artifacts do not establish that the
+source checkout was clean. Security passed all seven jobs on this exact SHA.
+Main CI, Lifecycle and Documentation
 also passed ([CI](https://github.com/trickle-labs/pg-tide/actions/runs/53203827325),
 [Lifecycle](https://github.com/trickle-labs/pg-tide/actions/runs/53203827267),
 [Documentation](https://github.com/trickle-labs/pg-tide/actions/runs/53203827279),
@@ -170,7 +175,7 @@ also passed ([CI](https://github.com/trickle-labs/pg-tide/actions/runs/532038273
 |---|---|---|
 | Durable ownership/reference tracking across upgrade and restore | `scripts/test_claim_check_review_pg18.sh`, `tests/claim-check/fixture.sql`, `tests/claim-check/verify.sql` | Passed in the installed PG18 lifecycle job and local PG18.7 rerun: 0.54.1→0.54.4 upgrade, fresh install parity, logical restore, legacy object exclusion, ownership registry and ACL checks. |
 | Reclaim only after retained references are reconciled; bounded, idempotent recovery | Same fixture and verification SQL | Passed: two group offsets, retained and cross-outbox references, dry run, invalid limits, marker mismatch, rollback, crash before commit, restart after commit, repeated reclaim and exact survivors. Destructive calls remain explicitly quiesced-only. |
-| Live groups, bounded replay/preview, invalid inputs and interruption windows | `admitted_reader_live_and_bounded_replay` and `claim_check_cancelled_reader_releases_transaction` in `pg-tide-relay/tests/public_api_outbox_to_nats_e2e.rs` | Main v0.54.4 E2E passed on PR #102. It covers actual relay delivery, two consumer groups, bounded replay and preview, cancellation, retained-session reuse and exact checkpoints. The changed restricted-observability test is in [PR #103](https://github.com/trickle-labs/pg-tide/pull/103); its hosted checks must pass before merge. |
+| Live groups, bounded replay/preview, invalid inputs and interruption windows | `admitted_reader_live_and_bounded_replay` and `claim_check_cancelled_reader_releases_transaction` in `pg-tide-relay/tests/public_api_outbox_to_nats_e2e.rs` | Main v0.54.4 E2E passed on PR #102. It covers actual relay delivery, two consumer groups, bounded replay and preview, cancellation, retained-session reuse and exact checkpoints. The restricted-observability fix is in [PR #103](https://github.com/trickle-labs/pg-tide/pull/103); all hosted checks passed, including restricted-login NATS E2E and Security. |
 | Observability, cleanup permissions, storage budgets and recovery guidance | Restricted-role E2E, local PG18.7 runs below, this guide and `docs/src/operations/maintenance.md` | Metadata grants and status/receipt visibility are covered by PR #103. Synthetic storage and recovery pass. Production-scale budgets and an independent maintainer review remain open. |
 
 ### Restricted-reader and deployment evidence
@@ -182,7 +187,8 @@ select whole status/receipt tables. Owner heartbeat, receipt, health, offset
 and checkpoint timestamp were visible to the operator. The pre-fix main
 v0.54.4 binary also delivered with the default legacy path, which is the
 verified rollback for the no-schema-change runtime fix; it reproduced the old
-runtime-status warning.
+runtime-status warning. PR #103 passed 50 checks with no failures; one
+deployment-only job was skipped because publication was not authorized.
 
 A locally built v0.54.3 binary from commit
 `a2998d2186236f217e09d9677542476c99aae3b0` was rejected by the v0.54.4
