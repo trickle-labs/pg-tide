@@ -548,6 +548,9 @@ jobs:
           sudo -u postgres psql -c "ALTER USER postgres PASSWORD 'postgres';"
           sudo -u postgres createdb pgtide_e2e
 
+      - name: Verify heap restore and PITR before checkpoint advancement
+        run: bash scripts/test_restore_pg18.sh
+
       - name: Run public API outbox → NATS JetStream E2E
         env:
           PG_TIDE_E2E_DATABASE_URL: "postgres://postgres:postgres@127.0.0.1:5432/pgtide_e2e"
