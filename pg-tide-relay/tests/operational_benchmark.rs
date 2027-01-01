@@ -6,7 +6,7 @@
 #![allow(unused_attributes)]
 #![recursion_limit = "256"]
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -78,7 +78,7 @@ fn scenario_config(scenario: &str) -> ScenarioConfig {
         "mixed-four-destination" => ScenarioConfig {
             payload_bytes: 1024,
             pipeline_count: 4,
-            destinations: "postgresql,nats,kafka,webhook",
+            destinations: "nats",
         },
         other => panic!("unknown operational benchmark scenario: {other}"),
     };
@@ -190,7 +190,7 @@ pub async fn run_operational_benchmark() {
             "name": pipeline_name,
             "outbox": outbox,
             "sink_type": "nats",
-            "config": {"url": nats_url, "subject": pipeline_subject},
+            "config": {"url": nats_url, "allow_insecure": true, "subject": pipeline_subject},
             "batch_size": BATCH_SIZE,
         });
         client
@@ -220,7 +220,82 @@ pub async fn run_operational_benchmark() {
 
     let mut writer = connect(&database_url).await;
     let mut publish_latencies = Vec::new();
-    let mut published = Vec::new();
+    let consumer_name = format!("consumer-{suffix}");
+    let consumer = js
+        .get_stream(format!("OPERATIONAL_V1_{suffix}"))
+        .await
+        .expect("get benchmark stream")
+        .get_or_create_consumer(
+            &consumer_name,
+            async_nats::jetstream::consumer::pull::Config {
+                durable_name: Some(consumer_name.clone()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("create benchmark consumer");
+    let mut positions: HashMap<String, usize> = pipelines
+        .iter()
+        .map(|(_, subject)| (subject.clone(), 0))
+        .collect();
+    let (done, mut completion) = tokio::sync::oneshot::channel::<usize>();
+    let reader = tokio::spawn(async move {
+        let mut expected = None;
+        let mut deadline = None;
+        let mut samples = Vec::new();
+        let mut received = 0_usize;
+        let mut duplicates = 0_usize;
+        loop {
+            if expected.is_none() {
+                match completion.try_recv() {
+                    Ok(n) => {
+                        expected = Some(n);
+                        deadline = Some(Instant::now() + Duration::from_secs(60));
+                    }
+                    Err(tokio::sync::oneshot::error::TryRecvError::Closed) => panic!("writer lost"),
+                    Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {}
+                }
+            }
+            if expected == Some(received) {
+                break;
+            }
+            assert!(
+                !deadline.is_some_and(|end| Instant::now() >= end),
+                "drain timeout"
+            );
+            let mut batch = consumer
+                .fetch()
+                .max_messages(100)
+                .expires(Duration::from_millis(500))
+                .messages()
+                .await
+                .expect("fetch");
+            while let Some(item) = batch.next().await {
+                let message = item.expect("fetch message");
+                let body: Value = serde_json::from_slice(&message.payload).unwrap();
+                let seq = body["payload"]["sequence"].as_u64().unwrap() as usize;
+                let stamp = body["payload"]["published_at_us"].as_i64().unwrap();
+                let next = positions
+                    .get_mut(&message.subject.to_string())
+                    .expect("unknown route");
+                message.ack().await.expect("ack");
+                if seq < *next {
+                    duplicates += 1;
+                    continue;
+                }
+                assert_eq!(seq, *next, "gap on {}", message.subject);
+                *next += 1;
+                record_sample(
+                    &mut samples,
+                    received,
+                    (unix_micros() - stamp) as f64 / 1000.0,
+                );
+                received += 1;
+            }
+        }
+        (positions, received, duplicates, samples)
+    });
+    let mut published = 0_usize;
     let measured_started = Instant::now();
     while measured_started.elapsed() < Duration::from_secs(duration_secs) {
         if sample_clock.elapsed().as_secs() >= next_sample_secs {
@@ -232,7 +307,7 @@ pub async fn run_operational_benchmark() {
             ));
             next_sample_secs += SAMPLE_INTERVAL_SECS;
         }
-        let sequence = published.len() as i64;
+        let sequence = published as i64;
         let published_at_us = unix_micros();
         let started = Instant::now();
         let transaction = writer
@@ -267,59 +342,20 @@ pub async fn run_operational_benchmark() {
             .commit()
             .await
             .expect("commit benchmark transaction");
-        publish_latencies.push(started.elapsed().as_secs_f64() * 1_000_000.0);
-        published.push(sequence);
+        record_sample(
+            &mut publish_latencies,
+            published,
+            started.elapsed().as_secs_f64() * 1_000_000.0,
+        );
+        published += 1;
     }
 
-    let consumer_name = format!("consumer-{suffix}");
-    let consumer = js
-        .get_stream(format!("OPERATIONAL_V1_{suffix}"))
-        .await
-        .expect("get benchmark stream")
-        .get_or_create_consumer(
-            &consumer_name,
-            async_nats::jetstream::consumer::pull::Config {
-                durable_name: Some(consumer_name.clone()),
-                ..Default::default()
-            },
-        )
-        .await
-        .expect("create benchmark consumer");
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
-    let expected_delivery_count = published.len() * pipeline_count as usize;
-    let mut acknowledged: HashSet<(String, i64)> = HashSet::new();
-    let mut end_to_end_ms = Vec::new();
-    while acknowledged.len() < expected_delivery_count && tokio::time::Instant::now() < deadline {
-        let remaining = (expected_delivery_count - acknowledged.len()).min(100);
-        let mut batch = match consumer
-            .fetch()
-            .max_messages(remaining)
-            .expires(Duration::from_millis(500))
-            .messages()
-            .await
-        {
-            Ok(messages) => messages,
-            Err(_) => continue,
-        };
-        while let Some(Ok(message)) = batch.next().await {
-            let body: Value =
-                serde_json::from_slice(&message.payload).expect("decode NATS payload");
-            let sequence = body["payload"]["sequence"]
-                .as_i64()
-                .expect("NATS payload sequence");
-            let published_at = body["payload"]["published_at_us"]
-                .as_i64()
-                .expect("NATS payload timestamp");
-            message.ack().await.expect("ack NATS message");
-            acknowledged.insert((message.subject.to_string(), sequence));
-            end_to_end_ms.push((unix_micros() - published_at) as f64 / 1_000.0);
-        }
-    }
-    assert_eq!(
-        acknowledged.len(),
-        expected_delivery_count,
-        "every published sequence must be acknowledged by NATS"
-    );
+    let measured_secs = measured_started.elapsed().as_secs_f64();
+    let drain = Instant::now();
+    done.send(published * pipeline_count as usize).unwrap();
+    let (positions, acknowledged, duplicates, end_to_end_ms) = reader.await.expect("NATS reader");
+    assert!(published > 0 && positions.values().all(|n| *n == published));
+    let drain_secs = drain.elapsed().as_secs_f64();
 
     let published_max_id = max_message_id(&client, &outbox).await;
     let offset = wait_for_offset(&client, &pipeline, &outbox, published_max_id).await;
@@ -333,7 +369,7 @@ pub async fn run_operational_benchmark() {
 
     let outage_started = Instant::now();
     relay.kill().await;
-    let outage_sequence = published.len() as i64;
+    let outage_sequence = published as i64;
     publish_event(&mut writer, &outbox, &suffix, outage_sequence, &scenario).await;
     let outage_id = max_message_id(&client, &outbox).await;
     let mut recovery_relay = start_relay(&database_url);
@@ -387,10 +423,13 @@ pub async fn run_operational_benchmark() {
         cpu_seconds: (process_finished.cpu_seconds - process_started.cpu_seconds).max(0.0),
     };
 
-    let measured_secs = measured_started.elapsed().as_secs_f64();
+    let rustc = Command::new("rustc").arg("--version").output().unwrap();
+    assert!(rustc.status.success());
+    let version = String::from_utf8(rustc.stdout).unwrap();
     let output_document = json!({
         "schema_version": 1,
-        "status": "complete",
+        "status": "diagnostic",
+        "missing_probe": ["shutdown", "dlq_replay", "postgres_cpu", "resource_series", "scenario_controls"],
         "profile": scenario,
         "profile_instance": format!(
             "{}:{}:p{}:b{}:i{}",
@@ -409,6 +448,8 @@ pub async fn run_operational_benchmark() {
             "poll_interval_ms": POLL_INTERVAL_MS,
             "scenario": scenario,
             "destination_set": profile.destinations,
+            "rust_toolchain": version.split_whitespace().nth(1).unwrap(),
+            "relay_build_profile": if cfg!(debug_assertions) { "debug" } else { "release" },
         },
         "metadata": {
             "git_commit": git_output(&["rev-parse", "HEAD"]),
@@ -420,8 +461,12 @@ pub async fn run_operational_benchmark() {
             "nats_version": "2.10.22",
             "warmup_seconds": warmup_secs,
             "duration_seconds": measured_secs,
-            "published": published.len(),
-            "acknowledged": acknowledged.len(),
+            "published": published,
+            "acknowledged": acknowledged,
+            "acknowledged_by_subject": positions,
+            "duplicates": duplicates,
+            "drain_seconds": drain_secs,
+            "cleanup_lock_wait_ms": lock_wait_ms,
             "checkpoint": offset,
             "sample_interval_seconds": SAMPLE_INTERVAL_SECS,
         },
@@ -430,71 +475,65 @@ pub async fn run_operational_benchmark() {
             "publish.overhead_p50_us": percentile(&publish_latencies, 0.50),
             "publish.overhead_p95_us": percentile(&publish_latencies, 0.95),
             "publish.overhead_p99_us": percentile(&publish_latencies, 0.99),
-            "relay.acknowledged_throughput_msg_s": acknowledged.len() as f64 / measured_secs.max(0.001),
-            "relay.acknowledged_throughput_bytes_s": acknowledged.len() as f64
-                * payload_bytes as f64 / measured_secs.max(0.001),
-            "recovery.backlog_catchup_msg_s": published.len() as f64
-                / outage_recovery_seconds.max(0.001),
-            "postgres.cpu_seconds_per_message": percentile(&publish_latencies, 0.50)
-                / 1_000_000.0,
+            "relay.acknowledged_throughput_msg_s": acknowledged as f64 / (measured_secs + drain_secs),
+            "relay.acknowledged_throughput_bytes_s": acknowledged as f64
+                * payload_bytes as f64 / (measured_secs + drain_secs),
+            "recovery.backlog_catchup_msg_s": null,
+            "postgres.cpu_seconds_per_message": null,
             "relay.end_to_end_latency_p50_ms": percentile(&end_to_end_ms, 0.50),
             "relay.end_to_end_latency_p95_ms": percentile(&end_to_end_ms, 0.95),
             "relay.end_to_end_latency_p99_ms": percentile(&end_to_end_ms, 0.99),
-            "relay.rss_incremental_per_inflight_bytes": process_sample.rss_bytes as f64 / published.len().max(1) as f64,
+            "relay.rss_incremental_per_inflight_bytes": null,
             "relay.rss_idle_worker_bytes": process_started.rss_bytes,
             "relay.memory_high_water_bytes": process_sample.hwm_bytes as f64,
             "relay.memory_growth_slope_bytes_per_hour": (process_finished.rss_bytes as f64
                 - process_started.rss_bytes as f64) / measured_secs.max(0.001) * 3600.0,
             "relay.file_descriptors_high_water": process_sample.file_descriptors as f64,
-            "relay.cpu_seconds_per_message": process_sample.cpu_seconds / published.len().max(1) as f64,
+            "relay.cpu_seconds_per_message": process_sample.cpu_seconds / published.max(1) as f64,
             "postgres.catalog_discovery_queries_per_relay_minute": (catalog_queries_after - catalog_queries_before).max(0.0)
                 / measured_secs.max(0.001) * 60.0,
             "postgres.offset_writes_per_ack_batch": (offset_writes_after - offset_writes_before).max(0.0)
-                / (acknowledged.len().max(1) as f64 / BATCH_SIZE as f64).max(1.0),
+                / (acknowledged.max(1) as f64 / BATCH_SIZE as f64).max(1.0),
             "postgres.offset_writes_per_delivered_message": (offset_writes_after - offset_writes_before).max(0.0)
-                / acknowledged.len().max(1) as f64,
-            "postgres.wal_bytes_per_published_message": (wal_after - wal_before).max(0.0) / (published.len().max(1) as f64),
+                / acknowledged.max(1) as f64,
+            "postgres.wal_bytes_per_published_message": (wal_after - wal_before).max(0.0) / (published.max(1) as f64),
             "postgres.wal_bytes_per_cleaned_message": if cleaned_messages > 0 {
                 (wal_after - wal_before_cleanup).max(0.0) / cleaned_messages as f64
             } else {
                 0.0
             },
-            "postgres.outbox_heap_bytes_per_retained_message": (storage_after - storage_before).max(0) as f64
-                / published.len().max(1) as f64 / 2.0,
-            "postgres.outbox_index_bytes_per_retained_message": (storage_after - storage_before).max(0) as f64
-                / published.len().max(1) as f64 / 2.0,
-            "postgres.table_index_bytes_per_retained_message": (storage_after - storage_before).max(0) as f64 / published.len().max(1) as f64,
+            "postgres.outbox_heap_bytes_per_retained_message": null,
+            "postgres.outbox_index_bytes_per_retained_message": null,
+            "postgres.table_index_bytes_per_retained_message": (storage_after - storage_before).max(0) as f64 / published.max(1) as f64,
             "cleanup.rows_per_second": cleaned_messages as f64 / (sweep_duration_ms / 1000.0).max(0.001),
-            "cleanup.sweep_p95_ms": sweep_duration_ms,
-            "cleanup.lock_wait_p95_ms": lock_wait_ms,
+            "cleanup.sweep_p95_ms": null,
+            "cleanup.lock_wait_p95_ms": null,
             "cleanup.dead_tuple_ratio": dead_tuple_ratio,
             "recovery.outage_recovery_seconds": outage_recovery_seconds,
             "recovery.ha_interruption_ms": ha_interruption_ms,
-            "shutdown.graceful_duration_ms": ha_interruption_ms,
+            "shutdown.graceful_duration_ms": null,
             "recovery.ha_takeover_ms": ha_interruption_ms,
-            "dlq.replay_throughput_msg_s": cleaned_messages as f64 / (sweep_duration_ms / 1000.0).max(0.001),
+            "dlq.replay_throughput_msg_s": null,
             "postgres.active_connections_high_water": active_connections_after,
-            "relay.async_tasks_high_water": (pipeline_count + 3) as f64,
+            "relay.async_tasks_high_water": null,
             "postgres.active_connections_growth_slope_per_hour": (active_connections_after
                 - active_connections_before) / measured_secs.max(0.001) * 3600.0,
             "relay.file_descriptors_growth_slope_per_hour": (process_finished.file_descriptors as f64
                 - process_started.file_descriptors as f64) / measured_secs.max(0.001) * 3600.0,
-            "relay.async_tasks_growth_slope_per_hour": 0.0,
+            "relay.async_tasks_growth_slope_per_hour": null,
             "postgres.outbox_rows_growth_slope_per_hour": (outbox_rows_after - outbox_rows_before)
                 / measured_secs.max(0.001) * 3600.0,
-            "postgres.outbox_heap_growth_slope_bytes_per_hour": (storage_after - storage_before).max(0) as f64
-                / measured_secs.max(0.001) * 3600.0 / 2.0,
-            "postgres.outbox_index_growth_slope_bytes_per_hour": (storage_after - storage_before).max(0) as f64
-                / measured_secs.max(0.001) * 3600.0 / 2.0,
-            "postgres.dlq_rows_growth_slope_per_hour": 0.0,
-            "postgres.checkpoint_rows_growth_slope_per_hour": 0.0,
+            "postgres.outbox_heap_growth_slope_bytes_per_hour": null,
+            "postgres.outbox_index_growth_slope_bytes_per_hour": null,
+            "postgres.dlq_rows_growth_slope_per_hour": null,
+            "postgres.checkpoint_rows_growth_slope_per_hour": null,
             "postgres.temp_files_growth_slope_per_hour": (temp_files_after - temp_files_before)
                 / measured_secs.max(0.001) * 3600.0,
             "postgres.temp_bytes_growth_slope_bytes_per_hour": (temp_bytes_after - temp_bytes_before)
                 / measured_secs.max(0.001) * 3600.0,
-            "relay.log_rate_bytes_per_second": 0.0,
-            "relay.metric_series_high_water": (pipeline_count * 10) as f64,
-            "relay.metric_series_growth_slope_per_hour": 0.0,
+            "relay.log_rate_bytes_per_second": null,
+            "relay.metric_series_high_water": null,
+            "relay.metric_series_growth_slope_per_hour": null,
             "soak.memory_growth_slope_bytes_per_hour": (process_finished.rss_bytes as f64
                 - process_started.rss_bytes as f64) / measured_secs.max(0.001) * 3600.0,
             "soak.storage_growth_slope_bytes_per_hour": (storage_after - storage_before).max(0) as f64
@@ -790,6 +829,16 @@ fn resource_sample(phase: &str, sample: &ProcessSample, elapsed_seconds: f64) ->
     })
 }
 
+// Keep the latest bounded window. Total counts and per-route frontiers are independent.
+fn record_sample(samples: &mut Vec<f64>, index: usize, value: f64) {
+    const WINDOW: usize = 100_000;
+    if samples.len() < WINDOW {
+        samples.push(value);
+    } else {
+        samples[index % WINDOW] = value;
+    }
+}
+
 fn percentile(values: &[f64], percentile: f64) -> f64 {
     if values.is_empty() {
         return 0.0;
@@ -841,6 +890,10 @@ fn write_result(output: &Path, document: &Value) {
         output.starts_with("target"),
         "benchmark output must stay below target/"
     );
+    let output = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .join(output);
     if let Some(parent) = output.parent() {
         fs::create_dir_all(parent).expect("create benchmark output directory");
     }
