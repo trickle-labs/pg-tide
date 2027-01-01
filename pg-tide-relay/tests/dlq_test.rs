@@ -43,21 +43,34 @@ async fn test_dlq_insert_and_list() {
     assert!(!resolved);
 }
 
+// Use the same serialized envelope format as the forward relay.
+fn retry_envelope(key: &str) -> serde_json::Value {
+    serde_json::to_value(pg_tide_relay::envelope::RelayMessage {
+        dedup_key: key.to_owned(),
+        subject: "orders.created".to_owned(),
+        op: "insert".to_owned(),
+        payload: serde_json::json!({}),
+        ..Default::default()
+    })
+    .expect("serialize retry envelope")
+}
+
 #[tokio::test]
 async fn test_dlq_retry_marks_entry() {
     let db = PgTideTestDb::start().await;
     setup_dlq(&db).await;
 
+    let envelope = retry_envelope("key-002");
     let row = db
         .client
         .query_one(
             "INSERT INTO tide.relay_dlq
                (relay_mode, pipeline_name, source_name, sink_name,
-                dedup_key, payload, error_message, error_kind)
+                dedup_key, payload, error_message, error_kind, retry_envelope)
              VALUES ('forward', 'p', 's', 'k', 'key-002',
-                     '{}'::jsonb, 'err', 'decode')
+                     '{}'::jsonb, 'err', 'decode', $1)
              RETURNING id",
-            &[],
+            &[&envelope],
         )
         .await
         .expect("insert");
@@ -71,13 +84,35 @@ async fn test_dlq_retry_marks_entry() {
     let row = db
         .client
         .query_one(
-            "SELECT retried_at IS NOT NULL AS retried FROM tide.relay_dlq WHERE id = $1",
+            "SELECT retry_requested_at::text, retried_at IS NULL, NOT resolved,
+                    retry_envelope, error_message
+               FROM tide.relay_dlq WHERE id = $1",
             &[&id],
         )
         .await
-        .expect("select");
-    let retried: bool = row.get("retried");
-    assert!(retried, "retried_at should be set after relay_dlq_retry");
+        .expect("select request");
+    let requested: String = row.get(0);
+    assert!(row.get::<_, bool>(1), "request is not a delivery attempt");
+    assert!(row.get::<_, bool>(2), "request must not resolve");
+    assert_eq!(row.get::<_, serde_json::Value>(3), envelope);
+    assert_eq!(row.get::<_, String>(4), "err");
+
+    db.client
+        .execute("SELECT tide.relay_dlq_retry($1)", &[&id])
+        .await
+        .expect("repeat request");
+    let unchanged: bool = db
+        .client
+        .query_one(
+            "SELECT retry_requested_at::text = $2 AND retried_at IS NULL
+                    AND NOT resolved
+               FROM tide.relay_dlq WHERE id = $1",
+            &[&id, &requested],
+        )
+        .await
+        .expect("inspect repeated request")
+        .get(0);
+    assert!(unchanged, "request timestamp changed");
 }
 
 #[tokio::test]
@@ -85,21 +120,39 @@ async fn test_dlq_retry_all() {
     let db = PgTideTestDb::start().await;
     setup_dlq(&db).await;
 
-    // Insert 3 entries.
+    // Insert three retryable entries with valid envelopes.
     for i in 0..3_i32 {
         let key = format!("key-{i:03}");
+        let envelope = retry_envelope(&key);
         db.client
             .execute(
                 "INSERT INTO tide.relay_dlq
                    (relay_mode, pipeline_name, source_name, sink_name,
-                    dedup_key, payload, error_message, error_kind)
+                    dedup_key, payload, error_message, error_kind, retry_envelope)
                  VALUES ('forward', 'p', 's', 'k', $1,
-                         '{}'::jsonb, 'err', 'sink_permanent')",
-                &[&key],
+                         '{}'::jsonb, 'err', 'sink_permanent', $2)",
+                &[&key, &envelope],
             )
             .await
             .unwrap();
     }
+
+    // Legacy entries lack the envelope required for safe redelivery;
+    // resolved entries must not be requeued either.
+    let envelope = retry_envelope("resolved-key");
+    db.client
+        .execute(
+            "INSERT INTO tide.relay_dlq
+               (relay_mode, pipeline_name, source_name, sink_name,
+                dedup_key, payload, error_message, error_kind, retry_envelope, resolved)
+             VALUES ('forward', 'p', 's', 'k', 'legacy-key',
+                     '{}'::jsonb, 'err', 'sink_permanent', NULL, false),
+                    ('forward', 'p', 's', 'k', 'resolved-key',
+                     '{}'::jsonb, 'err', 'sink_permanent', $1, true)",
+            &[&envelope],
+        )
+        .await
+        .expect("insert ineligible entries");
 
     let marked: i64 = db
         .client
@@ -109,6 +162,31 @@ async fn test_dlq_retry_all() {
         .get(0);
 
     assert_eq!(marked, 3);
+    let row = db
+        .client
+        .query_one(
+            "SELECT count(*) FILTER (WHERE retry_requested_at IS NOT NULL),
+                    count(*) FILTER (WHERE retried_at IS NOT NULL),
+                    count(*) FILTER (WHERE resolved),
+                    count(*) FILTER (WHERE dedup_key IN ('legacy-key', 'resolved-key')
+                                      AND retry_requested_at IS NOT NULL)
+               FROM tide.relay_dlq",
+            &[],
+        )
+        .await
+        .expect("inspect bulk retry requests");
+    assert_eq!(row.get::<_, i64>(0), 3);
+    assert_eq!(row.get::<_, i64>(1), 0);
+    assert_eq!(row.get::<_, i64>(2), 1);
+    assert_eq!(row.get::<_, i64>(3), 0);
+
+    let repeated: i64 = db
+        .client
+        .query_one("SELECT tide.relay_dlq_retry_all()", &[])
+        .await
+        .expect("repeat bulk request")
+        .get(0);
+    assert_eq!(repeated, 0, "pending requests must not be counted again");
 }
 
 #[tokio::test]
