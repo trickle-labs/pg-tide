@@ -16,6 +16,20 @@ impl RelayProcess {
         relay_group: &str,
         hook: Option<(&str, &std::path::Path)>,
     ) -> Self {
+        Self::start_with_options(database_url, relay_group, hook, false)
+    }
+
+    #[allow(dead_code)]
+    pub fn start_admitted(database_url: &str, relay_group: &str) -> Self {
+        Self::start_with_options(database_url, relay_group, None, true)
+    }
+
+    fn start_with_options(
+        database_url: &str,
+        relay_group: &str,
+        hook: Option<(&str, &std::path::Path)>,
+        reader_admission: bool,
+    ) -> Self {
         let binary = std::env::var("PG_TIDE_E2E_RELAY_BIN")
             .or_else(|_| std::env::var("PG_TIDE_RELAY_BIN"))
             .unwrap_or_else(|_| {
@@ -30,6 +44,9 @@ impl RelayProcess {
             command
                 .env("PG_TIDE_FAILPOINT", point)
                 .env("PG_TIDE_FAILPOINT_READY", marker);
+        }
+        if reader_admission {
+            command.arg("--claim-check-admission");
         }
         let child = command
             .args([

@@ -30,26 +30,31 @@ sql source_db -c "ALTER EXTENSION pg_tide UPDATE TO '0.54.2'"
 sql source_db -c "BEGIN; ALTER EXTENSION pg_tide UPDATE TO '0.54.3'; ROLLBACK;"
 [[ $(sql source_db -c "SELECT extversion = '0.54.2' AND to_regprocedure('tide.claim_check_read_batch_v2(text,bigint,integer)') IS NULL FROM pg_extension WHERE extname='pg_tide'") == t ]]
 sql source_db -c "ALTER EXTENSION pg_tide UPDATE TO '0.54.3'"
+sql source_db -c "BEGIN; ALTER EXTENSION pg_tide UPDATE TO '0.54.4'; ROLLBACK;"
+[[ $(sql source_db -c "SELECT extversion = '0.54.3' AND to_regprocedure('tide.claim_check_read_range_v2(text,bigint,bigint,integer)') IS NULL FROM pg_extension WHERE extname='pg_tide'") == t ]]
+sql source_db -c "ALTER EXTENSION pg_tide UPDATE TO '0.54.4'"
 createdb fresh_db
-sql fresh_db -c "CREATE EXTENSION pg_tide VERSION '0.54.3'"
+sql fresh_db -c "CREATE EXTENSION pg_tide VERSION '0.54.4'"
 for db in source_db fresh_db; do
-    [[ $(sql "$db" -c "SELECT extversion FROM pg_extension WHERE extname='pg_tide'") == 0.54.3 ]]
+    [[ $(sql "$db" -c "SELECT extversion FROM pg_extension WHERE extname='pg_tide'") == 0.54.4 ]]
     [[ $(sql "$db" -c "SELECT 'tide.claim_check_owned_objects'::regclass::oid = ANY(extconfig) FROM pg_extension WHERE extname='pg_tide'") == t ]]
     [[ $(sql "$db" -c "SELECT count(*) FROM tide.claim_check_owned_objects") == 0 ]]
     [[ $(sql "$db" -c "SELECT to_regrole('tide_claim_check_reader_v2') IS NULL") == t ]]
-    # All five functions are packaged extension members, not ad-hoc test SQL.
+    # All eight functions are packaged extension members, not ad-hoc test SQL.
     [[ $(sql "$db" -c "SELECT count(*) FROM pg_depend d
         JOIN pg_extension e ON d.refobjid=e.oid AND d.refclassid='pg_extension'::regclass
         JOIN pg_proc p ON d.objid=p.oid AND d.classid='pg_proc'::regclass
         WHERE d.deptype='e' AND e.extname='pg_tide'
           AND p.pronamespace='tide'::regnamespace AND p.proname IN
           ('claim_check_reader_require_v2','claim_check_materialize_v2',
-           'claim_check_read_batch_v2','claim_check_poll_group_v2','claim_check_ack_group_v2')") == 5 ]]
+           'claim_check_read_batch_v2','claim_check_poll_group_v2','claim_check_ack_group_v2',
+           'claim_check_read_range_v2','claim_check_poll_group_for_outbox_v2','claim_check_ack_group_for_outbox_v2')") == 8 ]]
     [[ $(sql "$db" -c "SELECT count(*) FROM pg_proc p
         CROSS JOIN LATERAL aclexplode(coalesce(p.proacl,acldefault('f',p.proowner))) a
         WHERE p.pronamespace='tide'::regnamespace AND p.proname IN
           ('claim_check_reader_require_v2','claim_check_materialize_v2',
-           'claim_check_read_batch_v2','claim_check_poll_group_v2','claim_check_ack_group_v2')
+           'claim_check_read_batch_v2','claim_check_poll_group_v2','claim_check_ack_group_v2',
+           'claim_check_read_range_v2','claim_check_poll_group_for_outbox_v2','claim_check_ack_group_for_outbox_v2')
           AND a.grantee <> p.proowner") == 0 ]]
     # Positive controls ensure these are the actual application roles, not empty placeholders.
     [[ $(sql "$db" -c "SELECT has_schema_privilege('tide_publisher','tide','USAGE') AND has_schema_privilege('tide_relay','tide','USAGE') AND has_function_privilege('tide_publisher','tide.outbox_publish_large(text,jsonb,text,integer)','EXECUTE')") == t ]]

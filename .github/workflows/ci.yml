@@ -634,7 +634,7 @@ jobs:
 
       - name: Verify versioned claim-check migration on installed PostgreSQL 18
         run: |
-          cp sql/pg_tide--0.54.1--0.54.2.sql sql/pg_tide--0.54.2--0.54.3.sql /usr/share/postgresql/18/extension/
+          cp sql/pg_tide--0.54.1--0.54.2.sql sql/pg_tide--0.54.2--0.54.3.sql sql/pg_tide--0.54.3--0.54.4.sql /usr/share/postgresql/18/extension/
           python3 scripts/run_required_test.py claim-check-admission-pg18-pr
           python3 scripts/check_required_tests.py --check-results target/required-tests --ids claim-check-admission-pg18-pr
 

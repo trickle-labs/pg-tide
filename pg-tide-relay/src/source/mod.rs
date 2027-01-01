@@ -34,6 +34,15 @@ pub trait Source: Send {
         })
     }
 
+    /// Configure the inclusive upper limit of a one-shot replay.
+    fn configure_bounded_replay(
+        &mut self,
+        from_offset: i64,
+        _through_offset: i64,
+    ) -> Result<(), RelayError> {
+        self.configure_replay(from_offset)
+    }
+
     /// Gracefully close the source (release resources, stop background tasks).
     async fn close(&mut self) -> Result<(), RelayError>;
 }

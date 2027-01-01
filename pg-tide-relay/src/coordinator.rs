@@ -40,6 +40,7 @@ pub struct Coordinator {
     tenant_id: Option<String>,
     /// v0.35.0: Delivery receipt background sweep interval (hours, default 24).
     sweep_interval_hours: u64,
+    reader_admission: bool,
 }
 
 /// Execute one bounded replay through the normal worker without changing the
@@ -50,6 +51,18 @@ pub async fn run_replay_once(
     from_id: i64,
     to_id: i64,
     batch_size: i64,
+) -> Result<(i64, i64), RelayError> {
+    run_replay_once_with_admission(db_url, pipeline_name, from_id, to_id, batch_size, false).await
+}
+
+/// Explicitly select the admitted reader protocol for a bounded invocation.
+pub async fn run_replay_once_with_admission(
+    db_url: &str,
+    pipeline_name: &str,
+    from_id: i64,
+    to_id: i64,
+    batch_size: i64,
+    reader_admission: bool,
 ) -> Result<(i64, i64), RelayError> {
     if from_id < 0 || to_id < from_id || !(1..=10_000).contains(&batch_size) {
         return Err(RelayError::InvalidConfig {
@@ -106,6 +119,7 @@ pub async fn run_replay_once(
             status_enabled: false,
             owner_token: "replay".to_string(),
             replay: Some(ReplayRange { from_id, to_id }),
+            reader_admission,
         },
         metrics,
         health,
@@ -153,7 +167,13 @@ impl Coordinator {
             max_owned_pipelines: 50, // default: matches tide.relay_limits
             tenant_id: None,
             sweep_interval_hours: 24,
+            reader_admission: false,
         }
+    }
+
+    /// Opt in to the database-enforced reader APIs for every worker.
+    pub fn set_reader_admission(&mut self, enabled: bool) {
+        self.reader_admission = enabled;
     }
 
     /// Set the maximum number of pipelines this coordinator will own.
@@ -724,6 +744,7 @@ impl Coordinator {
             let worker_metrics = Arc::clone(&self.metrics);
             let worker_relay_group = self.relay_group_id.clone();
             let worker_health = Arc::clone(&self.health);
+            let reader_admission = self.reader_admission;
             let handle = tokio::spawn(async move {
                 let _task = task_metrics.track_owned_task("pipeline_worker");
                 run_pipeline_worker(
@@ -733,6 +754,7 @@ impl Coordinator {
                     worker_relay_group,
                     worker_metrics,
                     worker_health,
+                    reader_admission,
                     batch_size,
                     stop_rx,
                 )
@@ -860,7 +882,35 @@ impl Drop for WorkerGauges {
     }
 }
 
-async fn refresh_depths(db: &Client, group: &str, p: &PipelineConfig, metrics: &RelayMetrics) {
+async fn refresh_depths(
+    db: &Client,
+    group: &str,
+    p: &PipelineConfig,
+    metrics: &RelayMetrics,
+    reader_admission: bool,
+) {
+    if reader_admission {
+        // The restricted session cannot read the canonical relation. Omit
+        // the lag sample rather than issuing a raw query or reporting zero.
+        let _ = metrics
+            .consumer_lag
+            .remove_label_values(&[&p.name, &p.tenant_name]);
+        let depth = db
+            .query_one(
+                "SELECT count(*) FROM (SELECT 1 FROM tide.relay_dlq
+                 WHERE pipeline_name=$1 AND NOT resolved LIMIT 10001) d",
+                &[&p.name],
+            )
+            .await
+            .ok()
+            .map(|row| row.get::<_, i64>(0));
+        if let Some(value) = depth.filter(|n| *n <= 10000) {
+            metrics.dlq_depth.with_label_values(&[&p.name]).set(value);
+        } else {
+            let _ = metrics.dlq_depth.remove_label_values(&[&p.name]);
+        }
+        return;
+    }
     let outbox = p.opt_str(&["source", "outbox"]).unwrap_or(&p.name);
     let consumer_group = p.opt_str(&["source", "consumer_group"]);
     // A single snapshot. Omit oversized counts instead of reporting a false ceiling.
@@ -951,6 +1001,7 @@ struct WorkerRuntime {
     status_enabled: bool,
     owner_token: String,
     replay: Option<ReplayRange>,
+    reader_admission: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -968,6 +1019,7 @@ async fn run_pipeline_worker(
     relay_group_id: String,
     metrics: Arc<RelayMetrics>,
     health: Arc<RwLock<HealthState>>,
+    reader_admission: bool,
     batch_size: i64,
     mut stop_rx: watch::Receiver<bool>,
 ) {
@@ -989,7 +1041,7 @@ async fn run_pipeline_worker(
     {
         metrics.heartbeat(&name);
     }
-    refresh_depths(&db, &relay_group_id, &pipeline, &metrics).await;
+    refresh_depths(&db, &relay_group_id, &pipeline, &metrics, reader_admission).await;
 
     // Drop the worker future (and any in-progress read transaction) before
     // issuing subsequent status queries on the shared ownership session.
@@ -1002,6 +1054,7 @@ async fn run_pipeline_worker(
                 status_enabled,
                 owner_token: owner_token.clone(),
                 replay: None,
+                reader_admission,
             },
             metrics.clone(),
             health.clone(),
@@ -1086,6 +1139,12 @@ async fn worker_inner(
     // This enforces tenant isolation at the PostgreSQL connection level.
     if let Some(db_role) = pipeline.opt_str(&["db_role"]) {
         if !db_role.is_empty() {
+            if runtime.reader_admission {
+                return Err(RelayError::InvalidConfig {
+                    name: pipeline.name.clone(),
+                    reason: "admitted readers require authenticated login; db_role is not supported".to_string(),
+                });
+            }
             // Validate the role name before interpolating into SQL.
             crate::config::validate_relay_identifier(db_role).map_err(|e| {
                 RelayError::InvalidConfig {
@@ -1172,9 +1231,15 @@ async fn worker_inner(
         );
     }
 
-    let mut source = build_source(&pipeline, Arc::clone(&db), &runtime.relay_group_id).await?;
-    if let Some(from_offset) = replay_from {
-        source.configure_replay(from_offset)?;
+    let mut source = build_source(
+        &pipeline,
+        Arc::clone(&db),
+        &runtime.relay_group_id,
+        runtime.reader_admission,
+    )
+    .await?;
+    if let Some(range) = runtime.replay {
+        source.configure_bounded_replay(range.from_id, range.to_id)?;
     }
     let mut sink = build_sink(&pipeline, Arc::clone(&db)).await?;
     sink.set_wire_format(wire_format);
@@ -1217,7 +1282,14 @@ async fn worker_inner(
             {
                 metrics.heartbeat(&pipeline.name);
             }
-            refresh_depths(&db, &runtime.relay_group_id, &pipeline, &metrics).await;
+            refresh_depths(
+                &db,
+                &runtime.relay_group_id,
+                &pipeline,
+                &metrics,
+                runtime.reader_admission,
+            )
+            .await;
             last_runtime_heartbeat = Instant::now();
         }
         if *stop_rx.borrow() {
@@ -2345,6 +2417,7 @@ async fn build_source(
     pipeline: &PipelineConfig,
     db: Arc<Client>,
     relay_group_id: &str,
+    reader_admission: bool,
 ) -> Result<Box<dyn crate::source::Source>, RelayError> {
     if pipeline.require_str(&["source_type"])? != "outbox" {
         return Err(RelayError::InvalidConfig {
@@ -2365,7 +2438,7 @@ async fn build_source(
         let visibility = pipeline
             .opt_i64(&["source", "visibility_seconds"])
             .unwrap_or(30) as i32;
-        let source = crate::source::outbox::OutboxPollerSource::new_consumer_group(
+        let mut source = crate::source::outbox::OutboxPollerSource::new_consumer_group(
             db,
             outbox,
             subject_template,
@@ -2376,9 +2449,12 @@ async fn build_source(
             visibility,
         )
         .await?;
+        if reader_admission {
+            source.enable_reader_admission().await?;
+        }
         Ok(Box::new(source))
     } else {
-        let source = crate::source::outbox::OutboxPollerSource::new_simple_native(
+        let mut source = crate::source::outbox::OutboxPollerSource::new_simple_native(
             db,
             outbox,
             subject_template,
@@ -2386,6 +2462,9 @@ async fn build_source(
             &pipeline.name,
         )
         .await?;
+        if reader_admission {
+            source.enable_reader_admission().await?;
+        }
         Ok(Box::new(source))
     }
 }
@@ -2536,7 +2615,7 @@ pub async fn build_source_for_validation(
     db: Arc<Client>,
     relay_group_id: &str,
 ) -> Result<Box<dyn crate::source::Source>, RelayError> {
-    build_source(pipeline, db, relay_group_id).await
+    build_source(pipeline, db, relay_group_id, false).await
 }
 
 /// Build a sink for validation purposes (used by `pg-tide validate-config`).

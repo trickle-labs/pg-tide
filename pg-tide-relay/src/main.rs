@@ -298,7 +298,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             return Ok(());
         }
         Some(Commands::Replay(replay_cmd)) => {
-            if let Err(error) = cmd::replay::run_replay_command(replay_cmd, &cfg.postgres_url).await
+            if let Err(error) = cmd::replay::run_replay_command(
+                replay_cmd,
+                &cfg.postgres_url,
+                cli.claim_check_admission,
+            )
+            .await
             {
                 exit_with_diagnostic("replay", "relay.replay", error.as_ref(), cli.output_format);
             }
@@ -394,6 +399,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     };
     emit_compatibility_success(&compatibility, cli.output_format)?;
+    if cli.claim_check_admission {
+        // A zero-row server read checks the authenticated login, before
+        // acquiring ownership or starting the coordinator.
+        pg_tide_relay::source::outbox::read_admitted_preview(
+            &compatibility_client,
+            "admission-probe",
+            0,
+            0,
+            1,
+        )
+        .await?;
+    }
 
     tracing::info!(
         version = env!("CARGO_PKG_VERSION"),
@@ -472,6 +489,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
     // v0.15.0: Apply max_owned_pipelines from config.
     coordinator.set_max_owned_pipelines(cfg.max_owned_pipelines);
+    coordinator.set_reader_admission(cli.claim_check_admission);
     // v0.25.0: Apply tenant_id for multi-tenant relay groups.
     if let Some(ref tid) = cfg.tenant_id {
         coordinator.set_tenant_id(tid.clone());

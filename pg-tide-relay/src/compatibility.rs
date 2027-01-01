@@ -258,6 +258,8 @@ mod tests {
         assert!(evaluate("0.54.2", Some("0.54.1")).is_err());
         assert!(evaluate("0.54.2", Some("0.54.3")).is_err());
         assert!(evaluate("0.54.3", Some("0.54.2")).is_err());
+        assert!(evaluate("0.54.3", Some("0.54.4")).is_err());
+        assert!(evaluate("0.54.4", Some("0.54.3")).is_err());
     }
 
     #[test]
@@ -273,7 +275,7 @@ mod tests {
         let error = evaluate("0.54.0", Some("not-a-version")).unwrap_err();
         assert_eq!(
             error.to_string(),
-            "PGTIDE_EXTENSION_VERSION_INCOMPATIBLE: installed_version=not-a-version; relay_version=0.54.0; policy_version=v1; compatibility_class=incompatible; supported_range=0.53.0..=0.54.3; next_action=Upgrade or restore pg_tide to 0.53.0 or 0.54.3, then restart pg-tide.; reason=malformed extension version"
+            "PGTIDE_EXTENSION_VERSION_INCOMPATIBLE: installed_version=not-a-version; relay_version=0.54.0; policy_version=v1; compatibility_class=incompatible; supported_range=0.53.0..=0.54.4; next_action=Upgrade or restore pg_tide to 0.53.0 or 0.54.4, then restart pg-tide.; reason=malformed extension version"
         );
     }
 }

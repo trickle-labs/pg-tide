@@ -31,6 +31,7 @@ fn validate_replay_range(from_id: i64, to_id: i64, batch_size: i64) -> Result<Re
 pub async fn run_replay_command(
     cmd: ReplayCommands,
     default_url: &str,
+    reader_admission: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     match cmd {
         ReplayCommands::Execute {
@@ -49,7 +50,7 @@ pub async fn run_replay_command(
                 eprintln!("error: --postgres-url is required for replay execute");
                 std::process::exit(1);
             }
-            run_replay_execute(&url, &pipeline, range).await
+            run_replay_execute(&url, &pipeline, range, reader_admission).await
         }
         ReplayCommands::Preview {
             outbox,
@@ -65,7 +66,7 @@ pub async fn run_replay_command(
                 eprintln!("error: --postgres-url is required for replay preview");
                 std::process::exit(1);
             }
-            run_replay_preview(&url, &outbox, from_id, to_id, limit).await
+            run_replay_preview(&url, &outbox, from_id, to_id, limit, reader_admission).await
         }
         ReplayCommands::DlqResolve {
             pipeline,
@@ -105,26 +106,32 @@ async fn run_replay_preview(
     from_id: i64,
     to_id: i64,
     limit: i32,
+    reader_admission: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let (client, conn) = pg_tls::connect(url).await?;
     tokio::spawn(async move {
         let _ = conn.await;
     });
 
-    let rows = client
-        .query(
-            "SELECT id, outbox_name, payload, headers, created_at, consumed_at IS NOT NULL AS consumed
-             FROM tide.tide_outbox_messages
-             WHERE outbox_name = $1 AND id BETWEEN $2 AND $3
-             ORDER BY id
-             LIMIT $4",
-            &[&outbox, &from_id, &to_id, &(limit as i64)],
-        )
-        .await?;
+    let rows = if reader_admission {
+        pg_tide_relay::source::outbox::read_admitted_preview(&client, outbox, from_id, to_id, limit)
+            .await?
+    } else {
+        client
+            .query(
+                "SELECT id, outbox_name, payload, headers, created_at, consumed_at IS NOT NULL AS consumed
+                 FROM tide.tide_outbox_messages
+                 WHERE outbox_name = $1 AND id BETWEEN $2 AND $3
+                 ORDER BY id
+                 LIMIT $4",
+                &[&outbox, &from_id, &to_id, &(limit as i64)],
+            )
+            .await?
+    };
 
     for row in &rows {
         let id: i64 = row.get("id");
-        let outbox_name: String = row.get("outbox_name");
+        let outbox_name = outbox;
         let payload: serde_json::Value = row.get("payload");
         let headers: serde_json::Value = row.get("headers");
         let created_at: chrono::DateTime<chrono::Utc> = row.get("created_at");
@@ -211,10 +218,17 @@ async fn run_replay_execute(
     url: &str,
     pipeline: &str,
     range: ReplayRange,
+    reader_admission: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let (before, after) =
-        coordinator::run_replay_once(url, pipeline, range.from_id, range.to_id, range.batch_size)
-            .await?;
+    let (before, after) = coordinator::run_replay_once_with_admission(
+        url,
+        pipeline,
+        range.from_id,
+        range.to_id,
+        range.batch_size,
+        reader_admission,
+    )
+    .await?;
     println!(
         "bounded replay complete: pipeline='{pipeline}' from_id={} to_id={} batch_size={} live_checkpoint={} -> {}",
         range.from_id, range.to_id, range.batch_size, before, after

@@ -1,5 +1,5 @@
 schema_version = 1
-inventory_version = "0.54.3"
+inventory_version = "0.54.4"
 
 [[test]]
 id = "connector-registry-pr"
@@ -218,7 +218,7 @@ triggers = ["pull_request", "push"]
 workflow = ".github/workflows/ci.yml"
 ci_job = "public-api-nats-e2e"
 command = "bash scripts/test_claim_check_review_pg18.sh"
-targets = ["sql/pg_tide--0.54.2--0.54.3.sql", "scripts/test_claim_check_review_pg18.sh", "tests/claim-check/reader-admission-regression.sh"]
+targets = ["sql/pg_tide--0.54.2--0.54.3.sql", "sql/pg_tide--0.54.3--0.54.4.sql", "scripts/test_claim_check_review_pg18.sh", "tests/claim-check/reader-admission-regression.sh"]
 dependencies = ["postgresql-18", "cargo-pgrx-0.18.0"]
 owner = "@grove"
 blocking = true
@@ -234,7 +234,7 @@ triggers = ["pull_request", "push"]
 workflow = ".github/workflows/ci.yml"
 ci_job = "public-api-nats-e2e"
 command = "cargo test --package pg-tide-relay --test public_api_outbox_to_nats_e2e -- --ignored --test-threads=1 --nocapture"
-min_executed_tests = 4
+min_executed_tests = 5
 targets = ["pg-tide-relay/tests/public_api_outbox_to_nats_e2e.rs"]
 dependencies = ["docker", "postgresql-18", "cargo-pgrx-0.18.0"]
 owner = "@grove"
