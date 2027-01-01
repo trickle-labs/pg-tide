@@ -289,6 +289,10 @@ pub const MIGRATIONS: &[(&str, &str)] = &[
         "0.54.0 -> 0.54.1",
         include_str!("../../../sql/pg_tide--0.54.0--0.54.1.sql"),
     ),
+    (
+        "0.54.1 -> 0.54.2",
+        include_str!("../../../sql/pg_tide--0.54.1--0.54.2.sql"),
+    ),
 ];
 
 /// Install the v0.1.0 base schema then apply all migrations through the current

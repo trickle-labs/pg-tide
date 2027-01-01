@@ -1,10 +1,10 @@
-# Issue #94 — claim-check ownership review
+# Issue #94 — versioned claim-check ownership
        
-This is an **uninstalled verification candidate**, not a migration to run on
-production. It intentionally does not change the extension version, public
-SQL surface, release artifact, or automatic sweep. It depends on PR #93,
-which removes per-consumer large-object unlinking. Review and hosted PG18
-execution must precede versioned integration.
+The 0.54.1 to 0.54.2 migration packages the verified ownership registry and
+explicitly invoked maintenance function. It depends on PR #93, which removes
+per-consumer unlinking, and PR #95, which exercises the review candidate.
+The historical candidate.sql is not used in the installed regression.
+Automatic reclamation is not enabled.
 
 ## Proposed invariant
 
@@ -25,7 +25,7 @@ decoded after a live acknowledgement.
 
 ## Verification operation and limits
 
-The test-only function is invoker-rights and private to the schema owner.
+The installed maintenance function is invoker-rights and restricted to the registry owner.
 It defaults to dry-run and accepts at most 100 entries per invocation.
 Results include examined, referenced, missing, mismatched, eligible,
 reclaimed, reclaimed_bytes (logical serialized bytes, not on-disk heap size),
@@ -47,18 +47,14 @@ ownership or metadata is outside the supported maintenance contract.
 On interruption before commit, both object and registry remain; after commit,
 repeating a batch does not remove anything twice. Logical dump/restore must
 include the registry, large objects, markers and roles/ownership; partial
-restore or owner remapping must fail closed and be investigated. The review
-replacement of the extension function must be reapplied on a throwaway
-restored database because it is not a versioned migration. For production
-integration a new extension migration with config-dump registration and
-upgrade/recovery evidence is required. Do not infer old ownership from
+restore or owner remapping must fail closed and be investigated. The registry is registered for extension configuration dumps; restored tests must not reapply migration SQL. Do not infer old ownership from
 payloads or manually garbage-collect unverified objects.
 
 ## Evidence and review gates
 
 The installed PostgreSQL 18 CI job executes
 `scripts/test_claim_check_review_pg18.sh` in a private, disposable cluster.
-It checks a legacy unowned object, an unrelated object, atomic publish,
+It installs the verified 0.54.1 predecessor, upgrades to 0.54.2, and compares behavior against a fresh 0.54.2 install. It checks the configuration dump registration and publisher/relay ACLs, a legacy unowned object, an unrelated object, atomic publish,
 two-group retention, cross-outbox reference protection, dry run, argument
 validation, marker mismatch, rollback, crash before and after commit, logical
 restore, exact surviving objects and logical storage delta. The #93 public
@@ -68,8 +64,7 @@ Remaining gates before production integration:
 - Hosted test results, including #93 real sink crash/replay evidence.
 - An independently reviewed cross-reader synchronization design, including
   mixed-version relays and lease expiry during decode.
-- Versioned migration and extension config-dump registration, ACL and
-  upgrade/restore tests using installed extension artifacts.
+- Successful hosted execution of the versioned migration and its ACL and upgrade/restore tests.
 - Production lock/time/byte budgets at realistic table and object sizes,
   observability and recovery runbook review; no automatic reclamation.
 - Independent Extension clean room and Security workflows.
