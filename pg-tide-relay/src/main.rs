@@ -406,36 +406,39 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let notif_tx_pg = notif_tx.clone();
     let notify_url = cfg.postgres_url.clone();
     tokio::spawn(async move {
-        // v0.15.0: Use pg_tls::connect to honour sslmode from the URL.
-        let pair = pg_tls::connect(&notify_url).await;
-        let (notif_client, notif_conn) = match pair {
-            Ok(p) => p,
-            Err(e) => {
-                tracing::error!("notification connection failed: {e}");
-                return;
-            }
-        };
-        if let Err(e) = notif_client.execute("LISTEN tide_relay_config", &[]).await {
-            tracing::error!("LISTEN setup failed: {e}");
-            return;
-        }
-        // Drive the connection manually so we can intercept notifications.
-        let mut conn = notif_conn;
-        let mut stream = std::pin::pin!(futures_util::stream::poll_fn(
-            move |cx| conn.poll_message(cx)
-        ));
-        while let Some(msg) = stream.next().await {
-            match msg {
-                Ok(tokio_postgres::AsyncMessage::Notification(_)) => {
-                    if notif_tx_pg.send(()).await.is_err() {
-                        break; // coordinator stopped.
+        while !notif_tx_pg.is_closed() {
+            match pg_tls::connect(&notify_url).await {
+                Ok((client, mut conn)) => {
+                    let listen = async {
+                        client.batch_execute("LISTEN tide_relay_config").await?;
+                        // Catch up with changes made before LISTEN took effect.
+                        let _ = notif_tx_pg.try_send(());
+                        notif_tx_pg.closed().await;
+                        Ok::<(), tokio_postgres::Error>(())
+                    };
+                    let drive = async {
+                        let mut stream = futures_util::stream::poll_fn(|cx| conn.poll_message(cx));
+                        while let Some(message) = stream.next().await {
+                            if let tokio_postgres::AsyncMessage::Notification(_) = message? {
+                                // A queued scan also covers this notification.
+                                let _ = notif_tx_pg.try_send(());
+                            }
+                        }
+                        Ok::<(), tokio_postgres::Error>(())
+                    };
+                    let result = tokio::select! {
+                        result = listen => result,
+                        result = drive => result,
+                    };
+                    if let Err(error) = result {
+                        tracing::warn!(%error, "notification subscription interrupted");
                     }
                 }
-                Ok(_) => {} // notices, etc.
-                Err(e) => {
-                    tracing::error!("notification connection error: {e}");
-                    break;
-                }
+                Err(error) => tracing::warn!(%error, "notification connection failed"),
+            }
+            tokio::select! {
+                _ = notif_tx_pg.closed() => break,
+                _ = tokio::time::sleep(Duration::from_secs(2)) => {}
             }
         }
     });

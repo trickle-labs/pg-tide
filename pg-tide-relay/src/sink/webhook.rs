@@ -34,6 +34,7 @@ pub fn validate_webhook_url(
 
 #[cfg(feature = "webhook")]
 pub struct WebhookSink {
+    wire: Box<dyn crate::wire_format::WireFormat>,
     client: Client,
     url: Url,
     #[allow(dead_code)]
@@ -91,6 +92,7 @@ impl WebhookSink {
             )
         })?;
         Ok(Self {
+            wire: Box::new(crate::wire_format::NativePgTideFormat::new()),
             client,
             url: parsed,
             timeout_secs,
@@ -108,6 +110,10 @@ impl super::Sink for WebhookSink {
         "webhook"
     }
 
+    fn set_wire_format(&mut self, format: Box<dyn crate::wire_format::WireFormat>) {
+        self.wire = format;
+    }
+
     async fn publish(&mut self, messages: &[RelayMessage]) -> Result<(), RelayError> {
         if messages.is_empty() {
             return Ok(());
@@ -117,12 +123,24 @@ impl super::Sink for WebhookSink {
         validate_webhook_url(&self.url, self.allow_http, self.ssrf_protection)?;
 
         let idempotency_key = idempotency_key(messages);
-        let body = serde_json::to_vec(messages).map_err(RelayError::Json)?;
+        let mut body = vec![b'['];
+        for (index, message) in messages.iter().enumerate() {
+            if index > 0 {
+                body.push(b',');
+            }
+            body.extend(super::encode_event(message, self.wire.as_ref())?);
+        }
+        body.push(b']');
+        let content_type = if self.wire.name() == "cloudevents" {
+            "application/cloudevents-batch+json"
+        } else {
+            "application/json"
+        };
 
         let mut request = self
             .client
             .post(self.url.clone())
-            .header("Content-Type", "application/json")
+            .header("Content-Type", content_type)
             .header("Idempotency-Key", &idempotency_key);
         if let Some(secret) = &self.signing_secret {
             let mut mac = Hmac::<Sha256>::new_from_slice(secret)

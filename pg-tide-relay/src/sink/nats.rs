@@ -190,6 +190,7 @@ fn publish_error(error: jetstream::context::PublishError) -> RelayError {
 
 #[cfg(feature = "nats")]
 pub struct NatsSink {
+    wire: Box<dyn crate::wire_format::WireFormat>,
     js: jetstream::Context,
     subject: SubjectSpec,
 }
@@ -304,7 +305,11 @@ impl NatsSink {
         let js = jetstream::new(client);
         let subject = SubjectSpec::from_config(subject, subject_template);
         subject.validate()?;
-        Ok(Self { js, subject })
+        Ok(Self {
+            wire: Box::new(crate::wire_format::NativePgTideFormat::new()),
+            js,
+            subject,
+        })
     }
 }
 #[cfg(feature = "nats")]
@@ -314,11 +319,15 @@ impl super::Sink for NatsSink {
         "nats"
     }
 
+    fn set_wire_format(&mut self, format: Box<dyn crate::wire_format::WireFormat>) {
+        self.wire = format;
+    }
+
     async fn publish(&mut self, messages: &[RelayMessage]) -> Result<(), RelayError> {
         use async_nats::HeaderMap;
 
         for msg in messages {
-            let payload = serde_json::to_vec(msg).map_err(RelayError::Json)?;
+            let payload = super::encode_event(msg, self.wire.as_ref())?;
 
             // v0.40.0: The sink renders the configured subject from the message
             // metadata (ADR-011 §13) rather than trusting a source-rendered one.

@@ -40,7 +40,7 @@ SELECT tide.relay_set_outbox_v2(
       'url', 'tls://nats.example:4222',
       'subject_template', 'orders.{event_type}'
     ),
-    'batch_size', 200
+    'batch_size', 100
   )
 );
 ```

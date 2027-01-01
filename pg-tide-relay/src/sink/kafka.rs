@@ -74,6 +74,7 @@ fn kafka_error(error: &KafkaError) -> RelayError {
 
 #[cfg(feature = "kafka")]
 pub struct KafkaSink {
+    wire: Box<dyn crate::wire_format::WireFormat>,
     producer: FutureProducer,
     topic_template: String,
 }
@@ -176,6 +177,7 @@ impl KafkaSink {
         let producer: FutureProducer = config.create().map_err(|error| kafka_error(&error))?;
 
         Ok(Self {
+            wire: Box::new(crate::wire_format::NativePgTideFormat::new()),
             producer,
             topic_template,
         })
@@ -189,11 +191,15 @@ impl super::Sink for KafkaSink {
         "kafka"
     }
 
+    fn set_wire_format(&mut self, format: Box<dyn crate::wire_format::WireFormat>) {
+        self.wire = format;
+    }
+
     async fn publish(&mut self, messages: &[RelayMessage]) -> Result<(), RelayError> {
         use std::time::Duration;
 
         for msg in messages {
-            let payload = serde_json::to_string(msg).map_err(RelayError::Json)?;
+            let payload = super::encode_event(msg, self.wire.as_ref())?;
             let key = msg.dedup_key.as_str();
 
             self.producer
