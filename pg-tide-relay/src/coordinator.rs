@@ -1142,7 +1142,9 @@ async fn worker_inner(
             if runtime.reader_admission {
                 return Err(RelayError::InvalidConfig {
                     name: pipeline.name.clone(),
-                    reason: "admitted readers require authenticated login; db_role is not supported".to_string(),
+                    reason:
+                        "admitted readers require authenticated login; db_role is not supported"
+                            .to_string(),
                 });
             }
             // Validate the role name before interpolating into SQL.

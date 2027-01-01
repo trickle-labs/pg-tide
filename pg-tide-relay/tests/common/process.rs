@@ -60,7 +60,11 @@ impl RelayProcess {
                 "warn",
                 "run",
             ])
-            .stdout(Stdio::null())
+            .stdout(if reader_admission {
+                Stdio::inherit()
+            } else {
+                Stdio::null()
+            })
             .stderr(Stdio::inherit())
             .spawn()
             .unwrap_or_else(|error| panic!("start relay binary {binary}: {error}"));

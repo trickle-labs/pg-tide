@@ -1275,7 +1275,6 @@ async fn claim_check_cancelled_reader_releases_transaction() {
     source.acknowledge(&messages[0]).await.unwrap();
 }
 
-
 /// Real restricted login, coordinator delivery, group acknowledgement and
 /// bounded replay. The fixture supplies only explicit API/metadata grants.
 #[tokio::test(flavor = "multi_thread")]
@@ -1291,6 +1290,19 @@ async fn admitted_reader_live_and_bounded_replay() {
     let (_, host_db) = rest.rsplit_once('@').expect("test database credentials");
     let reader_url = format!("{scheme}://cc_relay_fixture:fixture-only@{host_db}");
     let admin = connect(&admin_url).await;
+    // The relay catalog's tenant policy references this externally managed
+    // role even for non-admin readers. Never grant it to the admitted login.
+    let created_admin_role: bool = admin
+        .query_one("SELECT to_regrole('pg_tide_admin') IS NULL", &[])
+        .await
+        .unwrap()
+        .get(0);
+    if created_admin_role {
+        admin
+            .batch_execute("CREATE ROLE pg_tide_admin NOLOGIN")
+            .await
+            .unwrap();
+    }
     admin
         .batch_execute(
             "DROP EXTENSION IF EXISTS pg_tide CASCADE; CREATE EXTENSION pg_tide;
@@ -1303,7 +1315,8 @@ async fn admitted_reader_live_and_bounded_replay() {
                  tide.claim_check_poll_group_for_outbox_v2(text,text,text,integer,integer),
                  tide.claim_check_ack_group_for_outbox_v2(text,text,text,bigint)
                  TO tide_claim_check_reader_v2;
-             GRANT SELECT ON tide.relay_outbox_config, tide.relay_dlq TO tide_claim_check_reader_v2;
+             GRANT SELECT ON tide.relay_outbox_config, tide.relay_dlq,
+                 tide.relay_tenant_grants TO tide_claim_check_reader_v2;
              GRANT SELECT, INSERT, UPDATE ON tide.relay_consumer_offsets,
                  tide.relay_runtime_status TO tide_claim_check_reader_v2;
              SELECT tide.outbox_create_if_not_exists('orders', 24, 10000, 'none');
@@ -1360,6 +1373,28 @@ async fn admitted_reader_live_and_bounded_replay() {
         .get(0);
 
     let reader = Arc::new(connect(&reader_url).await);
+    let hidden: i64 = reader
+        .query_one(
+            "SELECT count(*) FROM tide.relay_outbox_config WHERE name='orders-nats' AND enabled",
+            &[],
+        )
+        .await
+        .expect("catalog ACL must permit the RLS-filtered query")
+        .get(0);
+    assert_eq!(hidden, 0, "pipeline must be hidden before tenant authorization");
+    admin
+        .batch_execute("SELECT tide.relay_grant_tenant('default', 'cc_relay_fixture')")
+        .await
+        .unwrap();
+    let visible: i64 = reader
+        .query_one(
+            "SELECT count(*) FROM tide.relay_outbox_config WHERE name='orders-nats' AND enabled",
+            &[],
+        )
+        .await
+        .expect("admitted login must be able to discover the authorized pipeline")
+        .get(0);
+    assert_eq!(visible, 1, "tenant authorization must expose the pipeline");
     assert!(reader
         .query("SELECT payload FROM tide.tide_outbox_messages", &[])
         .await
@@ -1382,7 +1417,7 @@ async fn admitted_reader_live_and_bounded_replay() {
 
     let daemon = RelayProcess::start_admitted(&reader_url, "e2e-a");
     let delivered = receive(&js, "admitted-delivery", 1, Duration::from_secs(20)).await;
-    assert_eq!(delivered.len(), 1);
+    assert_eq!(delivered.len(), 1, "admitted daemon did not deliver");
     let envelope: serde_json::Value = serde_json::from_slice(&delivered[0].payload).unwrap();
     assert_eq!(envelope["payload"], payload);
     assert_eq!(envelope["dedup_key"], format!("outbox_orders:{id}:0"));
@@ -1518,10 +1553,9 @@ async fn admitted_reader_live_and_bounded_replay() {
 
     // Only admitted range data is previewed, and the second malformed row
     // outside the bound cannot make the preview fail.
-    let rows =
-        pg_tide_relay::source::outbox::read_admitted_preview(&reader, "orders", id, id, 50)
-            .await
-            .unwrap();
+    let rows = pg_tide_relay::source::outbox::read_admitted_preview(&reader, "orders", id, id, 50)
+        .await
+        .unwrap();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].get::<_, serde_json::Value>("payload"), payload);
 
@@ -1535,4 +1569,10 @@ async fn admitted_reader_live_and_bounded_replay() {
         )
         .await
         .unwrap();
+    if created_admin_role {
+        admin
+            .batch_execute("DROP ROLE pg_tide_admin")
+            .await
+            .unwrap();
+    }
 }

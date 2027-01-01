@@ -223,7 +223,9 @@ impl super::Source for OutboxPollerSource {
                 ));
             }
             if batch_size < 1 {
-                return Err(RelayError::other("admitted reader batch size must be positive"));
+                return Err(RelayError::other(
+                    "admitted reader batch size must be positive",
+                ));
             }
             let limit = batch_size.min(1000) as i32;
             let transaction = OutboxReadTransaction::begin(&self.db, &self.outbox_name).await?;
@@ -265,7 +267,10 @@ impl super::Source for OutboxPollerSource {
                 .await
             }
             .await;
-            return transaction.finish(result).await.map_err(admitted_read_error);
+            return transaction
+                .finish(result)
+                .await
+                .map_err(admitted_read_error);
         }
         if let Some(group) = &self.consumer_group {
             poll_consumer_group(
@@ -298,7 +303,12 @@ impl super::Source for OutboxPollerSource {
                         .db
                         .execute(
                             "SELECT tide.claim_check_ack_group_for_outbox_v2($1,$2,$3,$4)",
-                            &[&self.outbox_name, &group.group_name, &group.consumer_id, offset],
+                            &[
+                                &self.outbox_name,
+                                &group.group_name,
+                                &group.consumer_id,
+                                offset,
+                            ],
                         )
                         .await
                         .map(|_| ())
