@@ -30,7 +30,7 @@ pub async fn decode_payload(
             .get("oid")
             .and_then(serde_json::Value::as_str)
             .ok_or_else(|| RelayError::other("native claim-check missing 'oid'"))?
-            .parse::<i64>()
+            .parse::<u32>()
             .map_err(|_| RelayError::other("native claim-check 'oid' is invalid"))?;
         let row = db
             .query_one("SELECT lo_get($1)", &[&oid])
@@ -67,7 +67,6 @@ pub struct OutboxPollerSource {
     worker_id: String,
     consumer_group: Option<ConsumerGroupConfig>,
     last_offset: i64,
-    pending_cc_oids: Vec<i64>,
     replay_mode: bool,
 }
 
@@ -98,7 +97,6 @@ impl OutboxPollerSource {
             worker_id: worker_id(),
             consumer_group: None,
             last_offset,
-            pending_cc_oids: Vec::new(),
             replay_mode: false,
         })
     }
@@ -129,7 +127,6 @@ impl OutboxPollerSource {
                 visibility_seconds,
             }),
             last_offset: 0,
-            pending_cc_oids: Vec::new(),
             replay_mode: false,
         })
     }
@@ -168,7 +165,6 @@ impl super::Source for OutboxPollerSource {
     }
 
     async fn poll(&mut self, batch_size: i64) -> Result<Vec<RelayMessage>, RelayError> {
-        self.pending_cc_oids.clear();
         if let Some(group) = &self.consumer_group {
             poll_consumer_group(
                 &self.db,
@@ -185,7 +181,6 @@ impl super::Source for OutboxPollerSource {
                 &self.subject_template,
                 self.last_offset,
                 batch_size,
-                &mut self.pending_cc_oids,
             )
             .await
         }
@@ -216,15 +211,10 @@ impl super::Source for OutboxPollerSource {
             }
         }
 
-        if !self.replay_mode {
-            for oid in std::mem::take(&mut self.pending_cc_oids) {
-                if let Err(error) = self.db.execute("SELECT lo_unlink($1)", &[&oid]).await {
-                    tracing::warn!(oid, error = %error, "lo_unlink failed after ack");
-                }
-            }
-        } else {
-            self.pending_cc_oids.clear();
-        }
+        // A checkpoint settles only this consumer's cursor, not the retained
+        // outbox row. Other groups and bounded replay can still need its
+        // claim-check object. Reclamation must be tied to owned-object
+        // retention, not a worker's individual acknowledgement.
         Ok(())
     }
 
@@ -239,7 +229,6 @@ async fn poll_simple_native(
     subject_template: &str,
     last_offset: i64,
     batch_size: i64,
-    pending_cc_oids: &mut Vec<i64>,
 ) -> Result<Vec<RelayMessage>, RelayError> {
     let rows = fenced_native_rows(db, outbox_name, last_offset, batch_size).await?;
     let logical_name = format!("outbox_{outbox_name}");
@@ -249,15 +238,6 @@ async fn poll_simple_native(
         let payload: serde_json::Value = row.get("payload");
         let headers: Option<serde_json::Value> = row.try_get("headers").ok();
         let created_at: Option<chrono::DateTime<chrono::Utc>> = row.try_get("created_at").ok();
-        if let Some(oid) = payload
-            .get("oid")
-            .and_then(serde_json::Value::as_str)
-            .and_then(|value| value.parse::<i64>().ok())
-        {
-            if payload.get("_cc").and_then(serde_json::Value::as_bool) == Some(true) {
-                pending_cc_oids.push(oid);
-            }
-        }
         let batch = decode_payload(&payload, db, outbox_name, id, true).await?;
         let mut batch_messages = batch.into_messages(&logical_name, subject_template);
         for message in &mut batch_messages {

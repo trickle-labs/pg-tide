@@ -422,6 +422,8 @@ async fn public_api_orders_only_ignores_other_outbox() {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires the disposable public API database and a failpoint-enabled binary"]
 async fn crash_windows_with_real_jetstream() {
+    use pg_tide_relay::delivery_model::{transition, DeliveryEvent, DeliveryFacts};
+
     let admin_url = std::env::var(E2E_ENV).expect("PG_TIDE_E2E_DATABASE_URL must be set");
 
     // ── NATS JetStream via testcontainers ────────────────────────────────
@@ -483,6 +485,7 @@ async fn crash_windows_with_real_jetstream() {
 
     let markers = tempfile::tempdir().unwrap();
     let mut previous = 0_i64;
+    let mut delivered = 0_u64;
     for (point, committed) in [
         ("after_poll_before_encode", false),
         ("after_encode_before_publish", false),
@@ -491,6 +494,13 @@ async fn crash_windows_with_real_jetstream() {
         ("after_offset_db_commit_before_cleanup", true),
         ("after_checkpoint_commit", true),
     ] {
+        let first_label = format!("{point}-first");
+        publish_business_event(&admin_url, &first_label, "order.created").await;
+        let first_id: i64 = client
+            .query_one("SELECT max(id) FROM tide.tide_outbox_messages", &[])
+            .await
+            .unwrap()
+            .get(0);
         publish_business_event(&admin_url, point, "order.created").await;
         let id: i64 = client
             .query_one("SELECT max(id) FROM tide.tide_outbox_messages", &[])
@@ -516,14 +526,57 @@ async fn crash_windows_with_real_jetstream() {
             .await
             .unwrap()
             .get(0);
-        assert_eq!(offset, if committed { id } else { previous }, "{point}");
+        let mut model = DeliveryFacts::polled(id as u64);
+        if point != "after_poll_before_encode" {
+            model = transition(model, DeliveryEvent::Encoded).unwrap();
+        }
+        if !matches!(
+            point,
+            "after_poll_before_encode" | "after_encode_before_publish"
+        ) {
+            model = transition(model, DeliveryEvent::PublishStarted).unwrap();
+            model = transition(model, DeliveryEvent::SinkAccepted).unwrap();
+            model = transition(
+                model,
+                DeliveryEvent::SinkAcknowledged {
+                    frontier: id as u64,
+                },
+            )
+            .unwrap();
+        }
+        if committed {
+            model = transition(model, DeliveryEvent::CheckpointCommitted).unwrap();
+        }
+        let expected_offset = if model.source_visible { previous } else { id };
+        assert_eq!(offset, expected_offset, "{point}: checkpoint versus model");
+        let expected_stored = delivered
+            + if model.sink_acknowledged_frontier.is_some() {
+                2
+            } else {
+                0
+            };
+        let mut stream = js.get_stream(STREAM).await.unwrap();
+        assert_eq!(
+            stream.info().await.unwrap().state.messages,
+            expected_stored,
+            "{point}: sink state versus model"
+        );
         let restarted = RelayProcess::start(&admin_url, "e2e-a");
         assert_eq!(wait_for_offset(&client, id).await, id);
-        let events = receive(&js, "crash-observer", 1, Duration::from_secs(15)).await;
-        assert_eq!(events.len(), 1, "{point}");
-        let event: serde_json::Value = serde_json::from_slice(&events[0].payload).unwrap();
-        assert_eq!(event["payload"]["order_id"], point);
-        assert_eq!(event["dedup_key"], format!("outbox_orders:{id}:0"));
+        let events = receive(&js, "crash-observer", 2, Duration::from_secs(15)).await;
+        assert_eq!(events.len(), 2, "{point}");
+        for (message, expected_id, label) in [
+            (&events[0], first_id, first_label.as_str()),
+            (&events[1], id, point),
+        ] {
+            let event: serde_json::Value = serde_json::from_slice(&message.payload).unwrap();
+            assert_eq!(event["payload"]["order_id"], label);
+            assert_eq!(event["dedup_key"], format!("outbox_orders:{expected_id}:0"));
+        }
+        delivered += 2;
+        let mut stream = js.get_stream(STREAM).await.unwrap();
+        let stored = stream.info().await.unwrap().state.messages;
+        assert_eq!(stored, delivered, "{point}: exact stored count");
         restarted.stop().await;
         previous = id;
     }
@@ -531,31 +584,49 @@ async fn crash_windows_with_real_jetstream() {
     let ready = markers.path().join("during_replay");
     let resume = markers.path().join("resume");
     let bound = previous.to_string();
-    let mut replay = tokio::process::Command::new(std::env::var("PG_TIDE_E2E_RELAY_BIN").unwrap())
-        .args([
-            "--postgres-url",
-            &admin_url,
-            "--relay-group-id",
-            "e2e-a",
-            "replay",
-            "execute",
-            "--pipeline",
-            "orders-nats",
-            "--from-id",
-            &bound,
-            "--to-id",
-            &bound,
-            "--batch-size",
-            "1",
-        ])
-        .env("PG_TIDE_FAILPOINT", "during_replay")
-        .env("PG_TIDE_FAILPOINT_READY", &ready)
-        .env("PG_TIDE_FAILPOINT_CONTINUE", &resume)
-        .kill_on_drop(true)
-        .spawn()
-        .unwrap();
+    let start_replay = || {
+        tokio::process::Command::new(std::env::var("PG_TIDE_E2E_RELAY_BIN").unwrap())
+            .args([
+                "--postgres-url",
+                &admin_url,
+                "--relay-group-id",
+                "e2e-a",
+                "replay",
+                "execute",
+                "--pipeline",
+                "orders-nats",
+                "--from-id",
+                &bound,
+                "--to-id",
+                &bound,
+                "--batch-size",
+                "1",
+            ])
+            .env("PG_TIDE_FAILPOINT", "during_replay")
+            .env("PG_TIDE_FAILPOINT_READY", &ready)
+            .env("PG_TIDE_FAILPOINT_CONTINUE", &resume)
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap()
+    };
+    let mut interrupted = start_replay();
     tokio::time::timeout(Duration::from_secs(30), async {
-        while !ready.exists() {
+        while std::fs::read_to_string(&ready).unwrap_or_default().trim() != "during_replay" {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("interrupted replay did not reach the barrier");
+    interrupted.kill().await.expect("kill replay");
+    assert!(!interrupted.wait().await.unwrap().success());
+    assert_eq!(wait_for_offset(&client, previous).await, previous);
+    let mut stream = js.get_stream(STREAM).await.unwrap();
+    assert_eq!(stream.info().await.unwrap().state.messages, delivered);
+    std::fs::remove_file(&ready).unwrap();
+
+    let mut replay = start_replay();
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while std::fs::read_to_string(&ready).unwrap_or_default().trim() != "during_replay" {
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
     })
@@ -564,7 +635,7 @@ async fn crash_windows_with_real_jetstream() {
     let live = RelayProcess::start(&admin_url, "e2e-a");
     publish_business_event(&admin_url, "live", "order.created").await;
     let advanced = wait_for_offset(&client, previous + 1).await;
-    std::fs::write(resume, b"go").unwrap();
+    std::fs::write(&resume, b"go").unwrap();
     assert!(tokio::time::timeout(Duration::from_secs(30), replay.wait())
         .await
         .unwrap()
@@ -583,6 +654,12 @@ async fn crash_windows_with_real_jetstream() {
     assert_eq!(final_offset, advanced);
     let observed = receive(&js, "crash-observer", 1, Duration::from_secs(15)).await;
     assert_eq!(observed.len(), 1);
+    let event: serde_json::Value = serde_json::from_slice(&observed[0].payload).unwrap();
+    assert_eq!(event["payload"]["order_id"], "live");
+    assert_eq!(event["dedup_key"], format!("outbox_orders:{advanced}:0"));
+    delivered += 1;
+    let mut stream = js.get_stream(STREAM).await.unwrap();
+    assert_eq!(stream.info().await.unwrap().state.messages, delivered);
     previous = advanced;
 
     async fn barrier(path: &std::path::Path, name: &str) {
@@ -672,6 +749,181 @@ async fn crash_windows_with_real_jetstream() {
             assert_eq!(event["payload"]["order_id"], expected);
             assert_eq!(event["dedup_key"], format!("outbox_orders:{id}:0"));
         }
+        delivered += 2;
         next.stop().await;
     }
+
+    // One real sink acknowledgement followed by a stream rejection in the
+    // same polled batch. The current settlement model writes the whole batch
+    // to DLQ, then advances the checkpoint. The accepted event must retain
+    // its original identity across a crash/retry.
+    publish_business_event(&admin_url, "partial-accepted", "order.created").await;
+    let good_id: i64 = client
+        .query_one("SELECT max(id) FROM tide.tide_outbox_messages", &[])
+        .await
+        .unwrap()
+        .get(0);
+    publish_business_event(&admin_url, &"x".repeat(4096), "order.created").await;
+    let bad_id: i64 = client
+        .query_one("SELECT max(id) FROM tide.tide_outbox_messages", &[])
+        .await
+        .unwrap()
+        .get(0);
+    let aged = client
+        .execute(
+            "UPDATE tide.tide_outbox_messages SET created_at = now() - interval '2 days'
+              WHERE outbox_name = 'orders' AND id IN ($1, $2)",
+            &[&good_id, &bad_id],
+        )
+        .await
+        .unwrap();
+    assert_eq!(aged, 2);
+    let marker = markers.path().join("partial-dlq-commit");
+    let worker =
+        RelayProcess::start_with_hook(&admin_url, "e2e-a", Some(("after_dlq_commit", &marker)));
+    barrier(&marker, "after_dlq_commit").await;
+    worker.stop().await;
+    assert_eq!(durable_state(&client, good_id).await, (previous, 1));
+    assert_eq!(durable_state(&client, bad_id).await, (previous, 1));
+    let mut stream = js.get_stream(STREAM).await.unwrap();
+    assert_eq!(stream.info().await.unwrap().state.messages, delivered + 1);
+
+    async fn remaining(client: &tokio_postgres::Client, first: i64, last: i64) -> i64 {
+        client
+            .query_one(
+                "SELECT count(*) FROM tide.tide_outbox_messages
+                  WHERE outbox_name = 'orders' AND id IN ($1, $2)",
+                &[&first, &last],
+            )
+            .await
+            .unwrap()
+            .get(0)
+    }
+    client
+        .query_one("SELECT tide.outbox_sweep('orders', 2, false)", &[])
+        .await
+        .expect("sweep before checkpoint commit");
+    assert_eq!(remaining(&client, good_id, bad_id).await, 2);
+
+    let worker = RelayProcess::start(&admin_url, "e2e-a");
+    assert_eq!(wait_for_offset(&client, bad_id).await, bad_id);
+    worker.stop().await;
+    assert_eq!(durable_state(&client, good_id).await, (bad_id, 1));
+    assert_eq!(durable_state(&client, bad_id).await, (bad_id, 1));
+    delivered += 1;
+    let observed = receive(&js, "crash-observer", 1, Duration::from_secs(15)).await;
+    assert_eq!(observed.len(), 1);
+    let event: serde_json::Value = serde_json::from_slice(&observed[0].payload).unwrap();
+    assert_eq!(event["payload"]["order_id"], "partial-accepted");
+    assert_eq!(event["dedup_key"], format!("outbox_orders:{good_id}:0"));
+    let mut stream = js.get_stream(STREAM).await.unwrap();
+    assert_eq!(stream.info().await.unwrap().state.messages, delivered);
+    client
+        .query_one("SELECT tide.outbox_sweep('orders', 2, false)", &[])
+        .await
+        .expect("sweep after checkpoint commit");
+    assert_eq!(remaining(&client, good_id, bad_id).await, 0);
+
+    // A claim-check object is shared by the retained event, not owned by the
+    // worker acknowledging it. Test an installed-extension large publish
+    // across a crash before committing the checkpoint, then a normal
+    // acknowledgement and bounded replay of the same retained source row.
+    client
+        .execute(
+            "SELECT tide.outbox_publish_large('orders', $1::jsonb, '', 1)",
+            &[&serde_json::json!({"order_id": "claim-check"})],
+        )
+        .await
+        .expect("publish claim-check event");
+    let row = client
+        .query_one(
+            "SELECT id, (payload->>'oid')::oid FROM tide.tide_outbox_messages
+              WHERE outbox_name = 'orders' ORDER BY id DESC LIMIT 1",
+            &[],
+        )
+        .await
+        .unwrap();
+    let claim_id: i64 = row.get(0);
+    let oid: u32 = row.get(1);
+    async fn object_exists(client: &tokio_postgres::Client, oid: u32) -> bool {
+        client
+            .query_one(
+                "SELECT EXISTS(SELECT 1 FROM pg_largeobject_metadata WHERE oid = $1)",
+                &[&oid],
+            )
+            .await
+            .unwrap()
+            .get(0)
+    }
+    let marker = markers.path().join("claim-check-commit");
+    let worker = RelayProcess::start_with_hook(
+        &admin_url,
+        "e2e-a",
+        Some(("before_checkpoint_commit", &marker)),
+    );
+    barrier(&marker, "before_checkpoint_commit").await;
+    assert!(object_exists(&client, oid).await);
+    worker.stop().await;
+    assert_eq!(wait_for_offset(&client, bad_id).await, bad_id);
+    let worker = RelayProcess::start(&admin_url, "e2e-a");
+    assert_eq!(wait_for_offset(&client, claim_id).await, claim_id);
+    // Receipt is written after the ordinary acknowledgement returns, so
+    // stopping here cannot race past the old eager large-object cleanup.
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let written: bool = client
+                .query_one(
+                    "SELECT EXISTS(SELECT 1 FROM tide.relay_delivery_receipts
+                       WHERE pipeline_name = 'orders-nats' AND message_id = $1)",
+                    &[&claim_id],
+                )
+                .await
+                .unwrap()
+                .get(0);
+            if written {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("normal acknowledgement did not finish");
+    let observed = receive(&js, "crash-observer", 1, Duration::from_secs(15)).await;
+    assert_eq!(observed.len(), 1);
+    let event: serde_json::Value = serde_json::from_slice(&observed[0].payload).unwrap();
+    assert_eq!(event["payload"]["order_id"], "claim-check");
+    assert_eq!(event["dedup_key"], format!("outbox_orders:{claim_id}:0"));
+    worker.stop().await;
+    assert!(object_exists(&client, oid).await);
+    let bound = claim_id.to_string();
+    let status = tokio::time::timeout(
+        Duration::from_secs(30),
+        tokio::process::Command::new(std::env::var("PG_TIDE_E2E_RELAY_BIN").unwrap())
+            .args([
+                "--postgres-url",
+                &admin_url,
+                "--relay-group-id",
+                "e2e-a",
+                "replay",
+                "execute",
+                "--pipeline",
+                "orders-nats",
+                "--from-id",
+                &bound,
+                "--to-id",
+                &bound,
+                "--batch-size",
+                "1",
+            ])
+            .kill_on_drop(true)
+            .status(),
+    )
+    .await
+    .expect("claim-check replay timed out")
+    .unwrap();
+    assert!(status.success());
+    assert!(object_exists(&client, oid).await);
+    assert_eq!(wait_for_offset(&client, claim_id).await, claim_id);
+    let mut stream = js.get_stream(STREAM).await.unwrap();
+    assert_eq!(stream.info().await.unwrap().state.messages, delivered + 1);
 }

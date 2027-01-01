@@ -21,6 +21,23 @@ They lack the complete envelope needed to reproduce routing and identity. Use
 a bounded replay from retained source rows when possible. If no source is
 available, keep the entry unresolved for manual reconciliation.
 
+## Bounded replay of retained source rows
+
+Use the native simple-outbox replay command for historical events:
+
+```bash
+pg-tide replay execute --pipeline my-pipeline --from-id 42 --to-id 50 --batch-size 2 --postgres-url "$PG_TIDE_POSTGRES_URL"
+```
+
+The range is inclusive; gaps and empty ranges are normal. The CLI batch size
+caps the configured pipeline batch size. Replay does not change live per-group
+checkpoints, drain the DLQ, write live DLQ dispositions or create live delivery
+receipts. A concurrent live worker may still advance its own checkpoint. A
+poll or publish error terminates replay with an error; a prior batch or part
+of a failed batch may already have reached the destination. Verify delivery
+by stable event identity before retrying the range. Existing dry-run settings
+still apply. The live DLQ retry command is separate.
+
 ## Request a retry
 
 Use one of the following methods for an eligible unresolved entry. Replace

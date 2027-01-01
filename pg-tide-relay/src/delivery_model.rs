@@ -285,17 +285,66 @@ mod tests {
         }
 
         #[test]
-        fn checkpoint_never_exceeds_acknowledged_frontier(checkpoint in 0_u64..u64::MAX) {
-            let facts = apply(
+        fn mismatched_frontiers_cannot_commit(
+            checkpoint in 1_u64..(u64::MAX / 2),
+            delta in 1_u64..(u64::MAX / 2),
+            accepted in any::<bool>(),
+        ) {
+            let mut pending = apply(
                 DeliveryFacts::polled(checkpoint),
-                &[
-                    DeliveryEvent::Encoded,
-                    DeliveryEvent::PublishStarted,
-                    DeliveryEvent::SinkAcknowledged { frontier: checkpoint },
-                    DeliveryEvent::CheckpointCommitted,
-                ],
+                &[DeliveryEvent::Encoded, DeliveryEvent::PublishStarted],
             );
-            prop_assert_eq!(facts.source_checkpoint, facts.sink_acknowledged_frontier);
+            if accepted {
+                pending = transition(pending, DeliveryEvent::SinkAccepted).unwrap();
+            }
+            for frontier in [checkpoint.saturating_sub(delta), checkpoint + delta] {
+                let rejected = transition(
+                    pending.clone(),
+                    DeliveryEvent::SinkAcknowledged { frontier },
+                )
+                .is_err();
+                prop_assert!(rejected, "mismatched acknowledgement was accepted");
+            }
+            prop_assert!(transition(pending.clone(), DeliveryEvent::CheckpointCommitted).is_err());
+            prop_assert!(transition(pending, DeliveryEvent::CleanupAllowed).is_err());
+        }
+
+        #[test]
+        fn multiple_batches_require_independent_terminal_dispositions(
+            gaps in prop::collection::vec(1_u64..1000, 1..20),
+            outcomes in prop::collection::vec(any::<bool>(), 1..20),
+        ) {
+            let mut checkpoint = 0;
+            let mut facts = DeliveryFacts::polled(checkpoint);
+            for (index, gap) in gaps.iter().enumerate() {
+                let target = checkpoint + gap;
+                if index == 0 {
+                    facts = DeliveryFacts::polled(target);
+                } else {
+                    facts = transition(facts, DeliveryEvent::NextBatch { checkpoint: target }).unwrap();
+                }
+                prop_assert_eq!(facts.sink_acknowledged_frontier, None);
+                prop_assert!(facts.source_visible);
+                prop_assert!(!facts.cleanup_allowed);
+                facts = apply(facts, &[DeliveryEvent::Encoded, DeliveryEvent::PublishStarted]);
+                prop_assert!(transition(facts.clone(), DeliveryEvent::CheckpointCommitted).is_err());
+                if outcomes[index % outcomes.len()] {
+                    facts = transition(facts, DeliveryEvent::SinkAcknowledged { frontier: target }).unwrap();
+                    prop_assert_eq!(facts.sink_acknowledged_frontier, Some(target));
+                } else {
+                    facts = transition(facts, DeliveryEvent::PublishFailed { transient: false }).unwrap();
+                    prop_assert!(transition(facts.clone(), DeliveryEvent::CheckpointCommitted).is_err());
+                    facts = transition(facts, DeliveryEvent::DlqPersisted).unwrap();
+                    prop_assert_eq!(facts.sink_acknowledged_frontier, None);
+                }
+                facts = transition(facts, DeliveryEvent::CheckpointCommitted).unwrap();
+                prop_assert_eq!(facts.source_checkpoint, Some(target));
+                prop_assert!(!facts.source_visible);
+                prop_assert!(!facts.cleanup_allowed);
+                facts = transition(facts, DeliveryEvent::CleanupAllowed).unwrap();
+                prop_assert!(facts.cleanup_allowed);
+                checkpoint = target;
+            }
         }
     }
 }
