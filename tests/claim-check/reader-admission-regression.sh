@@ -40,6 +40,17 @@ reader_admission_regression() {
           tide.claim_check_read_range_v2(text,bigint,bigint,integer),
           tide.claim_check_poll_group_for_outbox_v2(text,text,text,integer,integer),
           tide.claim_check_ack_group_for_outbox_v2(text,text,text,bigint) TO tide_claim_check_reader_v2;"
+    # The upgraded catalog must evaluate tenant RLS without the reserved
+    # pg_tide_admin role. Verify that a grant exposes only the authorized
+    # login's pipeline; no catalog owner or admin membership is needed.
+    sql admission_db -c "GRANT SELECT ON tide.relay_outbox_config, tide.relay_tenant_grants TO tide_claim_check_reader_v2;
+        SELECT tide.relay_set_outbox_v2('{\"name\":\"cc-admission-relay\",\"outbox\":\"admission\",\"sink_type\":\"nats\",\"config\":{\"url\":\"nats://localhost:4222\",\"subject\":\"admission.events\"}}');"
+    [[ $(sql admission_db -U cc_admitted_login -c "SELECT count(*) FROM tide.relay_outbox_config WHERE name='cc-admission-relay'") == 0 ]]
+    sql admission_db -c "SELECT tide.relay_grant_tenant('default', 'cc_admitted_login')"
+    [[ $(sql admission_db -U cc_admitted_login -c "SELECT count(*) FROM tide.relay_outbox_config WHERE name='cc-admission-relay'") == 1 ]]
+    [[ $(sql admission_db -U cc_admitted_other -c "SELECT count(*) FROM tide.relay_outbox_config WHERE name='cc-admission-relay'") == 0 ]]
+    sql admission_db -c "SELECT tide.relay_revoke_tenant('default', 'cc_admitted_login')"
+    [[ $(sql admission_db -U cc_admitted_login -c "SELECT count(*) FROM tide.relay_outbox_config WHERE name='cc-admission-relay'") == 0 ]]
     oid=$(sql admission_db -c "SELECT object_oid FROM tide.claim_check_owned_objects")
     id=$(sql admission_db -c "SELECT id FROM tide.tide_outbox_messages WHERE outbox_name='admission'")
     [[ $oid =~ ^[0-9]+$ && $id =~ ^[0-9]+$ ]]

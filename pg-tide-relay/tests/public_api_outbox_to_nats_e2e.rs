@@ -1290,19 +1290,6 @@ async fn admitted_reader_live_and_bounded_replay() {
     let (_, host_db) = rest.rsplit_once('@').expect("test database credentials");
     let reader_url = format!("{scheme}://cc_relay_fixture:fixture-only@{host_db}");
     let admin = connect(&admin_url).await;
-    // The relay catalog's tenant policy references this externally managed
-    // role even for non-admin readers. Never grant it to the admitted login.
-    let created_admin_role: bool = admin
-        .query_one("SELECT to_regrole('pg_tide_admin') IS NULL", &[])
-        .await
-        .unwrap()
-        .get(0);
-    if created_admin_role {
-        admin
-            .batch_execute("CREATE ROLE pg_tide_admin NOLOGIN")
-            .await
-            .unwrap();
-    }
     admin
         .batch_execute(
             "DROP EXTENSION IF EXISTS pg_tide CASCADE; CREATE EXTENSION pg_tide;
@@ -1381,7 +1368,10 @@ async fn admitted_reader_live_and_bounded_replay() {
         .await
         .expect("catalog ACL must permit the RLS-filtered query")
         .get(0);
-    assert_eq!(hidden, 0, "pipeline must be hidden before tenant authorization");
+    assert_eq!(
+        hidden, 0,
+        "pipeline must be hidden before tenant authorization"
+    );
     admin
         .batch_execute("SELECT tide.relay_grant_tenant('default', 'cc_relay_fixture')")
         .await
@@ -1569,10 +1559,4 @@ async fn admitted_reader_live_and_bounded_replay() {
         )
         .await
         .unwrap();
-    if created_admin_role {
-        admin
-            .batch_execute("DROP ROLE pg_tide_admin")
-            .await
-            .unwrap();
-    }
 }

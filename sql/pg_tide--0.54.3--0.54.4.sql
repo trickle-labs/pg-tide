@@ -89,3 +89,35 @@ BEGIN
     END LOOP;
 END;
 $$;
+
+-- The historical tenant policies resolve a reserved pg_ role name directly.
+-- A normal installation cannot create that role, so lookup must tolerate its
+-- absence. Preserve owner/tenant policies and the legacy admin check if the
+-- role exists; do not grant any additional privileges or bypass RLS.
+ALTER POLICY relay_outbox_tenant_isolation ON tide.relay_outbox_config
+    USING (
+        COALESCE(pg_catalog.pg_has_role(current_user,
+            pg_catalog.to_regrole('pg_tide_admin')::oid, 'MEMBER'), false)
+        OR EXISTS (
+            SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = current_user AND rolsuper
+        )
+        OR EXISTS (
+            SELECT 1 FROM tide.relay_tenant_grants g
+            WHERE g.tenant_name = relay_outbox_config.tenant_name
+              AND pg_has_role(current_user, g.role_name, 'MEMBER')
+        )
+    );
+
+ALTER POLICY relay_inbox_tenant_isolation ON tide.relay_inbox_config
+    USING (
+        COALESCE(pg_catalog.pg_has_role(current_user,
+            pg_catalog.to_regrole('pg_tide_admin')::oid, 'MEMBER'), false)
+        OR EXISTS (
+            SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = current_user AND rolsuper
+        )
+        OR EXISTS (
+            SELECT 1 FROM tide.relay_tenant_grants g
+            WHERE g.tenant_name = relay_inbox_config.tenant_name
+              AND pg_has_role(current_user, g.role_name, 'MEMBER')
+        )
+    );
