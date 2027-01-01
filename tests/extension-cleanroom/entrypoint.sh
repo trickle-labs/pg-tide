@@ -12,10 +12,11 @@ cargo pgrx --version > "${output_dir}/cargo-pgrx-version.txt" 2>&1 || true
 pg_config --version > "${output_dir}/postgres-version.txt" 2>&1 || true
 ulimit -c > "${output_dir}/core-limit.txt" 2>&1 || true
 
-cargo pgrx test pg18 --package pg-tide-ext -- --list > "$list_path" 2>&1 || true
+RUST_TEST_THREADS=1 cargo test --features 'pg18 pg_test' --no-default-features \
+    --package pg-tide-ext -- --list > "$list_path" 2>&1
 
 set +e
-cargo pgrx test pg18 --package pg-tide-ext 2>&1 | tee "$log_path"
+RUST_TEST_THREADS=1 cargo pgrx test pg18 --package pg-tide-ext 2>&1 | tee "$log_path"
 exit_code=${PIPESTATUS[0]}
 set -e
 

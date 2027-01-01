@@ -63,6 +63,30 @@ a CronJob. Use `--dry-run` first. The command reports blockers and progress
 per outbox and exits non-zero if any outbox fails; a database error is never
 reported as zero rows.
 
+### Partitioned retention correction
+
+The partitioned delete in releases v0.43.0 through v0.54.0 matched tuple
+locations without their owning relation. PostgreSQL can reuse the same `ctid`
+in different partitions, so an `id_range` sweep could delete rows outside its
+locked batch, including another outbox or an ID beyond the safe checkpoint.
+Heap storage does not have this cross-partition collision.
+
+Until a package containing the correction is installed, pause mutating
+`outbox_sweep()` and `outbox_truncate_delivered()` calls on `id_range`
+deployments. Dry runs do not execute the delete and cannot prove the mutation
+safe. Check `tide.outbox_storage_config` to identify the layout and preserve
+disk headroom while cleanup is paused. Install the corrected extension package
+on every PostgreSQL node and recycle existing server backends before resuming
+automated cleanup.
+
+If a deployment may have deleted rows, `tide.outbox_cleanup_state` reports
+cleanup counts but cannot identify rows that were deleted accidentally. Use a
+matching database backup or point-in-time recovery copy to identify the lost
+IDs and payloads, then replay them from the application source of record.
+Do not infer safety from `highest_deleted_id` alone: it records the highest ID
+returned by the delete and does not identify the full set of rows removed by
+the old code.
+
 ## Rewind and retirement
 
 Delete a pipeline or consumer group only when its replay history is no longer
