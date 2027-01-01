@@ -32,6 +32,25 @@ script only when its caller, contract, or procedure is listed here.
 - `run_quickstart_sql.py`: runs marked Quick Start SQL.
 - `run_required_test.py`: records required-test execution evidence.
 - `test_extension_cleanroom.py`: runs the packaged extension clean-room test.
+- `test_evidence_regressions.py`: exercises synthetic execution records and
+  rejects diagnostic-only performance samples.
+
+### Required Cargo test evidence
+
+Run the exact command from `tests/required-tests.toml` through
+`python3 scripts/run_required_test.py TEST_ID` and validate its record with
+`python3 scripts/check_required_tests.py --check-results target/required-tests --ids TEST_ID`.
+The designated CI job retains the JSON and command log even when a test fails.
+A passing record needs a zero exit status and at least one executed test (or
+the inventory minimum), without unexpected ignored tests. CI records the commit,
+workflow run and attempt. Filtered tests are recorded separately from ignored
+tests. The broad core suite explicitly filters service-only public API tests
+and operational benchmarks, which have their own jobs. Its total is an aggregate;
+dedicated test IDs are still required to prove their targets ran.
+
+The crash-test ID selects one test with test-only failpoints enabled. Ordinary
+public API and release builds retain the production feature profiles. The
+synthetic regression fixtures are never candidate evidence.
 
 ## Independent operator drills
 

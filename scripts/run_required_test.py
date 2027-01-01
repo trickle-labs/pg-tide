@@ -14,7 +14,7 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
-from check_required_tests import MANIFEST, InventoryError, check_manifest, load_manifest
+from check_required_tests import MANIFEST, InventoryError, check_manifest, is_cargo_suite, load_manifest
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -76,6 +76,10 @@ def main() -> int:
 
     output_dir.mkdir(parents=True, exist_ok=True)
     log_path = output_dir / f"{test_id}.log"
+    result_path = output_dir / f"{test_id}.json"
+    # A command that cannot start must not leave a previous passing record.
+    result_path.unlink(missing_ok=True)
+    log_path.unlink(missing_ok=True)
     started = datetime.now(timezone.utc)
     command = row["command"]
     env = os.environ.copy()
@@ -104,6 +108,7 @@ def main() -> int:
     nested = {}
     skipped = 0
     executed = None
+    filtered = None
     if nested_result is not None:
         try:
             nested = json.loads(nested_result.read_text())
@@ -118,12 +123,18 @@ def main() -> int:
         except (OSError, ValueError) as error:
             nested = {"first_failure": str(error)}
             return_code = return_code or 1
-    elif test_id in {"support-bundle-pr", "delivery-model-pr"}:
-        counts = re.findall(r"test result: ok\. (\d+) passed; \d+ failed; (\d+) ignored", log)
-        executed = sum(int(n) for n, _ in counts)
-        skipped = sum(int(n) for _, n in counts)
-        if not executed:
-            nested["first_failure"] = "No matching Rust tests passed"
+    elif is_cargo_suite(row):
+        plain = re.sub(r"\x1b\[[0-9;]*m", "", log)
+        counts = re.findall(
+            r"^test result: ok\. (\d+) passed; 0 failed; (\d+) ignored\b"
+            r"(?:; \d+ measured; (\d+) filtered out)?", plain, re.MULTILINE
+        )
+        executed = sum(int(passed) for passed, _, _ in counts)
+        skipped = sum(int(ignored) for _, ignored, _ in counts)
+        filtered = sum(int(filtered or 0) for _, _, filtered in counts)
+        minimum = row.get("min_executed_tests", 1)
+        if executed < minimum:
+            nested["first_failure"] = f"Expected at least {minimum} matching Rust test(s)"
             return_code = return_code or 1
     if row["blocking"] and skipped:
         return_code = return_code or 1
@@ -143,10 +154,12 @@ def main() -> int:
         "command": command,
         "job": os.environ.get("GITHUB_JOB", row["ci_job"]),
         "workflow_run_id": os.environ.get("GITHUB_RUN_ID"),
+        "workflow_run_attempt": os.environ.get("GITHUB_RUN_ATTEMPT"),
         "started_at": started.isoformat(),
         "completed_at": datetime.now(timezone.utc).isoformat(),
         "skipped_tests": skipped,
         "executed_tests": executed,
+        "filtered_tests": filtered,
         "first_failure": first_failure,
         "retry_count": 0,
         "flake_disposition": active_flake(test_id),
@@ -159,7 +172,9 @@ def main() -> int:
     }
     if nested_result is not None and nested_result.is_file():
         result["artifacts"].append(str(nested_result.relative_to(ROOT)))
-    (output_dir / f"{test_id}.json").write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
+    staging = result_path.with_suffix(".json.tmp")
+    staging.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
+    staging.replace(result_path)
     return return_code
 
 

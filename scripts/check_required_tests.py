@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import subprocess
 import sys
@@ -41,6 +42,21 @@ def load_manifest(path: Path = MANIFEST) -> dict[str, Any]:
 
 def workflow_jobs(workflow: Path) -> set[str]:
     return set(re.findall(r"^  ([A-Za-z0-9_-]+):\s*$", workflow.read_text(), re.MULTILINE))
+
+
+def job_invokes_required_test(workflow_text: str, job: str, test_id: str) -> bool:
+    jobs = list(re.finditer(r"^  ([A-Za-z0-9_-]+):[ \t]*$", workflow_text, re.MULTILINE))
+    for i, match in enumerate(jobs):
+        if match.group(1) != job:
+            continue
+        end = jobs[i + 1].start() if i + 1 < len(jobs) else len(workflow_text)
+        body = workflow_text[match.end():end]
+        return re.search(
+            rf"^\s*(?:(?:- )?run:\s*)?python3 scripts/run_required_test\.py {re.escape(test_id)}[ \t]*$",
+            body,
+            re.MULTILINE,
+        ) is not None
+    return False
 
 
 def just_recipes() -> set[str]:
@@ -96,6 +112,11 @@ def check_manifest(path: Path = MANIFEST) -> list[dict[str, Any]]:
             raise InventoryError(f"{test_id}: owner must identify a repository owner")
         if not isinstance(row["command"], str) or not row["command"].strip():
             raise InventoryError(f"{test_id}: command is required")
+        minimum = row.get("min_executed_tests", 1)
+        if type(minimum) is not int or minimum < 1:
+            raise InventoryError(f"{test_id}: min_executed_tests must be a positive integer")
+        if is_cargo_suite(row) and not job_invokes_required_test(workflow.read_text(), row["ci_job"], test_id):
+            raise InventoryError(f"{test_id}: {row['ci_job']} must invoke run_required_test.py for this ID")
         for recipe in re.findall(r"(?:^|[;&|])\s*just\s+([a-z0-9_-]+)", row["command"]):
             if recipe not in recipes:
                 raise InventoryError(f"{test_id}: unknown just recipe {recipe}")
@@ -131,6 +152,14 @@ def check_manifest(path: Path = MANIFEST) -> list[dict[str, Any]]:
     return rows
 
 
+def is_cargo_suite(row: dict[str, Any]) -> bool:
+    """Count direct Cargo runs and keep the two named filters under strict checks."""
+    return (
+        row["id"] in {"support-bundle-pr", "delivery-model-pr"}
+        or re.match(r"^\s*cargo\s+(?:\+\S+\s+)?test(?:\s|$)", row["command"]) is not None
+    )
+
+
 def current_commit() -> str | None:
     try:
         return subprocess.run(
@@ -157,6 +186,8 @@ def check_results(rows: list[dict[str, Any]], result_dir: Path, ids: list[str] |
             result = json.loads(path.read_text())
         except (OSError, json.JSONDecodeError) as error:
             raise InventoryError(f"{test_id}: invalid result JSON: {error}") from error
+        if not isinstance(result, dict):
+            raise InventoryError(f"{test_id}: result must be a JSON object")
         if result.get("schema_version") != 1:
             raise InventoryError(f"{test_id}: result schema_version must be 1")
         if result.get("id") != test_id:
@@ -165,6 +196,11 @@ def check_results(rows: list[dict[str, Any]], result_dir: Path, ids: list[str] |
             raise InventoryError(f"{test_id}: manifest/result version mismatch")
         if expected_commit and result.get("commit") != expected_commit:
             raise InventoryError(f"{test_id}: result commit does not match HEAD")
+        for env_name, field in (("GITHUB_RUN_ID", "workflow_run_id"),
+                                ("GITHUB_RUN_ATTEMPT", "workflow_run_attempt")):
+            expected = os.environ.get(env_name)
+            if expected and result.get(field) != expected:
+                raise InventoryError(f"{test_id}: result {field} does not match this workflow")
         if result.get("job") != row["ci_job"]:
             raise InventoryError(f"{test_id}: result was not produced by {row['ci_job']}")
         if result.get("command") != row["command"]:
@@ -173,10 +209,11 @@ def check_results(rows: list[dict[str, Any]], result_dir: Path, ids: list[str] |
             raise InventoryError(f"{test_id}: required result status is {result.get('status')!r}")
         if type(result.get("exit_status")) is not int or result["exit_status"] != 0:
             raise InventoryError(f"{test_id}: a passing result requires exit_status 0")
-        if test_id in {"support-bundle-pr", "delivery-model-pr", "extension-cleanroom"}:
+        if test_id == "extension-cleanroom" or is_cargo_suite(row):
             count = result.get("executed_tests")
-            if type(count) is not int or count < 1:
-                raise InventoryError(f"{test_id}: no executed tests")
+            minimum = row.get("min_executed_tests", 1)
+            if type(count) is not int or count < minimum:
+                raise InventoryError(f"{test_id}: expected at least {minimum} executed test(s)")
         skipped = result.get("skipped_tests")
         if type(skipped) is not int or skipped < 0:
             raise InventoryError(f"{test_id}: skipped_tests must be a non-negative integer")

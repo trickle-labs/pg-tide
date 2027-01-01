@@ -57,8 +57,18 @@ jobs:
       - name: Test bounded support bundle
         run: |
           python3 scripts/test_required_evidence.py
+          python3 scripts/test_evidence_regressions.py
           python3 scripts/run_required_test.py support-bundle-pr
           python3 scripts/check_required_tests.py --check-results target/required-tests --ids support-bundle-pr
+
+      - name: Upload required-test evidence
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: required-tests-${{ github.job }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            target/required-tests/support-bundle-pr.*
+          if-no-files-found: warn
 
   v1-surface:
     name: v1 surface boundary
@@ -256,7 +266,19 @@ jobs:
           python3 scripts/run_required_test.py delivery-model-pr
           python3 scripts/check_required_tests.py --check-results target/required-tests --ids delivery-model-pr
       - name: Run relay unit tests
-        run: cargo test --package pg-tide-relay --bins -- --test-threads=4
+        run: |
+          python3 scripts/run_required_test.py relay-unit-pr
+          python3 scripts/check_required_tests.py --check-results target/required-tests --ids relay-unit-pr
+
+      - name: Upload required-test evidence
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: required-tests-${{ github.job }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            target/required-tests/relay-unit-pr.*
+            target/required-tests/delivery-model-pr.*
+          if-no-files-found: warn
 
   test-integration:
     name: Relay Core Integration Tests
@@ -288,7 +310,18 @@ jobs:
           key: ${{ runner.os }}-cargo-integration-${{ hashFiles('**/Cargo.lock') }}
 
       - name: Run integration tests (testcontainers)
-        run: cargo test --package pg-tide-relay --test '*' --no-default-features --features core -- --test-threads=1
+        run: |
+          python3 scripts/run_required_test.py relay-integration-pr
+          python3 scripts/check_required_tests.py --check-results target/required-tests --ids relay-integration-pr
+
+      - name: Upload required-test evidence
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: required-tests-${{ github.job }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            target/required-tests/relay-integration-pr.*
+          if-no-files-found: warn
 
   test-integration-kafka:
     name: Integration Tests - Kafka KRaft (core-kafka)
@@ -311,7 +344,18 @@ jobs:
           key: ${{ runner.os }}-cargo-integration-kafka-${{ hashFiles('**/Cargo.lock') }}
 
       - name: Run Kafka KRaft protocol tests
-        run: cargo test --package pg-tide-relay --test kafka_test --no-default-features --features core-kafka -- --test-threads=1
+        run: |
+          python3 scripts/run_required_test.py kafka-integration-pr
+          python3 scripts/check_required_tests.py --check-results target/required-tests --ids kafka-integration-pr
+
+      - name: Upload required-test evidence
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: required-tests-${{ github.job }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            target/required-tests/kafka-integration-pr.*
+          if-no-files-found: warn
 
   # v0.16.0: Additional parallel integration test job groups by backend category.
   # Splits the 40+ test files into groups to reduce CI wall-clock time.
@@ -337,12 +381,22 @@ jobs:
 
       - name: Run core integration tests
         run: |
-          cargo test --package pg-tide-relay --test migration_test -- --test-threads=1
+          python3 scripts/run_required_test.py core-integration-pr
+          python3 scripts/check_required_tests.py --check-results target/required-tests --ids core-integration-pr
           cargo test --package pg-tide-relay --test sql_api_test -- --test-threads=1
           cargo test --package pg-tide-relay --test outbox_source_test -- --test-threads=1
           cargo test --package pg-tide-relay --test v037_validation_test -- --test-threads=1
           cargo test --package pg-tide-relay --test v038_validation_test -- --test-threads=1
           cargo test --package pg-tide-relay --test v040_validation_test -- --test-threads=1
+
+      - name: Upload required-test evidence
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: required-tests-${{ github.job }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            target/required-tests/core-integration-pr.*
+          if-no-files-found: warn
 
   # HA failover integration test for the retained forward relay.
   test-integration-ha:
@@ -417,7 +471,8 @@ jobs:
 
       - name: Run relay coordinator tests
         run: |
-          cargo test --package pg-tide-relay --test multi_pipeline_test -- --test-threads=1
+          python3 scripts/run_required_test.py relay-behavior-pr
+          python3 scripts/check_required_tests.py --check-results target/required-tests --ids relay-behavior-pr
           cargo test --package pg-tide-relay --test circuit_breaker_test -- --test-threads=1
           cargo test --package pg-tide-relay --test dlq_test -- --test-threads=1
           cargo test --package pg-tide-relay --test dlq_fault_injection_test -- --test-threads=1
@@ -426,10 +481,21 @@ jobs:
           cargo test --package pg-tide-relay --test outbox_source_test -- --test-threads=1
           cargo test --package pg-tide-relay --test batch_inbox_test -- --test-threads=1
           cargo test --package pg-tide-relay --test pg_inbox_sink_test -- --test-threads=1
-          cargo test --package pg-tide-relay --test replay_test -- --test-threads=1
+          python3 scripts/run_required_test.py replay-recovery-pr
+          python3 scripts/check_required_tests.py --check-results target/required-tests --ids replay-recovery-pr
           cargo test --package pg-tide-relay --test dry_run_test -- --test-threads=1
           cargo test --package pg-tide-relay --test sighup_test -- --test-threads=1
           cargo test --package pg-tide-relay --test backpressure_test -- --test-threads=1
+
+      - name: Upload required-test evidence
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: required-tests-${{ github.job }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            target/required-tests/relay-behavior-pr.*
+            target/required-tests/replay-recovery-pr.*
+          if-no-files-found: warn
 
   test-ext-pgrx:
     name: Extension pgrx Tests
@@ -553,25 +619,28 @@ jobs:
 
       - name: Run public API outbox → NATS JetStream E2E
         env:
-          PG_TIDE_E2E_DATABASE_URL: "postgres://postgres:postgres@127.0.0.1:5432/pgtide_e2e"
+          PG_TIDE_E2E_DATABASE_URL: "postgres://postgres:postgres@127.0.0.1:5432/pgtide_e2e?sslmode=disable"
           PG_TIDE_RELAY_BIN: "${{ github.workspace }}/target/debug/pg-tide"
         run: |
           cargo build --package pg-tide-relay --bin pg-tide --no-default-features --features core
-          PG_TIDE_E2E_DATABASE_URL="${PG_TIDE_E2E_DATABASE_URL}?sslmode=disable" \
-            cargo test --package pg-tide-relay --test public_api_outbox_to_nats_e2e -- \
-            --ignored --test-threads=1 --nocapture
+          python3 scripts/run_required_test.py public-api-nats-pr
+          python3 scripts/check_required_tests.py --check-results target/required-tests --ids public-api-nats-pr
 
       - name: Run public API outbox → PostgreSQL inbox E2E
         env:
           PG_TIDE_E2E_DATABASE_URL: "postgres://postgres:postgres@127.0.0.1:5432/pgtide_e2e?sslmode=disable"
           PG_TIDE_RELAY_BIN: "${{ github.workspace }}/target/debug/pg-tide"
-        run: cargo test --package pg-tide-relay --test public_api_outbox_to_pg_inbox_e2e -- --ignored --test-threads=1 --nocapture
+        run: |
+          python3 scripts/run_required_test.py public-api-pg-inbox-pr
+          python3 scripts/check_required_tests.py --check-results target/required-tests --ids public-api-pg-inbox-pr
 
       - name: Run public API outbox → webhook E2E
         env:
           PG_TIDE_E2E_DATABASE_URL: "postgres://postgres:postgres@127.0.0.1:5432/pgtide_e2e?sslmode=disable"
           PG_TIDE_RELAY_BIN: "${{ github.workspace }}/target/debug/pg-tide"
-        run: cargo test --package pg-tide-relay --test public_api_outbox_to_webhook_e2e -- --ignored --test-threads=1 --nocapture
+        run: |
+          python3 scripts/run_required_test.py public-api-webhook-pr
+          python3 scripts/check_required_tests.py --check-results target/required-tests --ids public-api-webhook-pr
 
       - name: Stop and restart an instrumented relay at delivery boundaries
         env:
@@ -579,10 +648,20 @@ jobs:
           PG_TIDE_E2E_RELAY_BIN: "${{ github.workspace }}/target/debug/pg-tide"
         run: |
           cargo build --package pg-tide-relay --bin pg-tide --features test-failpoints
-          cargo test --package pg-tide-relay --features test-failpoints \
-            --test public_api_outbox_to_nats_e2e -- \
-            --ignored --exact crash_windows_with_real_jetstream --nocapture | tee crash-result.log
-          grep -q "test result: ok. 1 passed" crash-result.log
+          python3 scripts/run_required_test.py delivery-crash-pr
+          python3 scripts/check_required_tests.py --check-results target/required-tests --ids delivery-crash-pr
+
+      - name: Upload required-test evidence
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: required-tests-${{ github.job }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            target/required-tests/public-api-nats-pr.*
+            target/required-tests/delivery-crash-pr.*
+            target/required-tests/public-api-pg-inbox-pr.*
+            target/required-tests/public-api-webhook-pr.*
+          if-no-files-found: warn
 
   public-api-kafka-e2e:
     name: Public API Outbox -> Kafka KRaft E2E
@@ -650,9 +729,18 @@ jobs:
           PG_TIDE_E2E_DATABASE_URL: "postgres://postgres:postgres@127.0.0.1:5432/pgtide_e2e?sslmode=disable"
         run: |
           cargo build --package pg-tide-relay --bin pg-tide --no-default-features --features core-kafka
-          PG_TIDE_RELAY_BIN="${{ github.workspace }}/target/debug/pg-tide" \
-            cargo test --package pg-tide-relay --test public_api_outbox_to_kafka_e2e \
-            --no-default-features --features core-kafka -- --ignored --test-threads=1 --nocapture
+          export PG_TIDE_RELAY_BIN="${{ github.workspace }}/target/debug/pg-tide"
+          python3 scripts/run_required_test.py public-api-kafka-pr
+          python3 scripts/check_required_tests.py --check-results target/required-tests --ids public-api-kafka-pr
+
+      - name: Upload required-test evidence
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: required-tests-${{ github.job }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            target/required-tests/public-api-kafka-pr.*
+          if-no-files-found: warn
 
   # v0.40.0 (Workstream H.3): Execute the marked Quick Start SQL blocks against a
   # real installed extension.

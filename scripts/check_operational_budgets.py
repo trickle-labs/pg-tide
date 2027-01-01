@@ -192,6 +192,8 @@ def environment_matches(expected: dict[str, Any], actual: dict[str, Any], identi
 def validate_run(result: dict[str, Any], label: str) -> None:
     status = result.get("status")
     reject_pending(status, f"{label}.status") if "status" in result else None
+    if status in {"diagnostic", "non_qualifying"}:
+        raise BudgetError(f"{label}: non-qualifying sample ({status})")
     if status in {"failed", "correctness_failed", "invalid"}:
         raise BudgetError(f"{label}: correctness failed")
     metadata = result.get("metadata")

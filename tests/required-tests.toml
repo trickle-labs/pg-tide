@@ -1,5 +1,5 @@
 schema_version = 1
-inventory_version = "0.54.0"
+inventory_version = "0.54.1"
 
 [[test]]
 id = "connector-registry-pr"
@@ -119,7 +119,7 @@ level = "pr"
 triggers = ["pull_request", "push"]
 workflow = ".github/workflows/ci.yml"
 ci_job = "test-unit"
-command = "just test-unit"
+command = "cargo test --package pg-tide-relay --bins -- --test-threads=4"
 targets = ["pg-tide-relay/src", "pg-tide-relay/tests"]
 dependencies = ["rust-1.97.1"]
 owner = "@grove"
@@ -135,7 +135,9 @@ level = "pr"
 triggers = ["pull_request", "push"]
 workflow = ".github/workflows/ci.yml"
 ci_job = "test-integration"
-command = "cargo test --package pg-tide-relay --test '*' --no-default-features --features core -- --test-threads=1"
+# Explicitly filter the environment-dependent tests here. Their dedicated PR
+# and scheduled/release jobs own their evidence; unexpected ignores still fail.
+command = "cargo test --package pg-tide-relay --test '*' --no-default-features --features core -- --test-threads=1 --skip operational_benchmark --skip operational_soak --skip public_api_outbox_to_nats_e2e --skip public_api_orders_only_ignores_other_outbox --skip public_api_outbox_to_pg_inbox_e2e --skip public_api_outbox_to_webhook_e2e --skip public_api_outbox_to_kafka_e2e"
 targets = ["pg-tide-relay/tests"]
 dependencies = ["rust-1.97.1", "docker"]
 owner = "@grove"
@@ -216,7 +218,24 @@ triggers = ["pull_request", "push"]
 workflow = ".github/workflows/ci.yml"
 ci_job = "public-api-nats-e2e"
 command = "cargo test --package pg-tide-relay --test public_api_outbox_to_nats_e2e -- --ignored --test-threads=1 --nocapture"
+min_executed_tests = 2
 targets = ["pg-tide-relay/tests/public_api_outbox_to_nats_e2e.rs"]
+dependencies = ["docker", "postgresql-18", "cargo-pgrx-0.18.0"]
+owner = "@grove"
+blocking = true
+max_retries = 0
+allow_local_skip = false
+flake_policy = "never-quarantine"
+evidence = ["target/required-tests/{id}.json"]
+
+[[test]]
+id = "delivery-crash-pr"
+level = "pr"
+triggers = ["pull_request", "push"]
+workflow = ".github/workflows/ci.yml"
+ci_job = "public-api-nats-e2e"
+command = "cargo test --package pg-tide-relay --features test-failpoints --test public_api_outbox_to_nats_e2e -- --ignored --exact crash_windows_with_real_jetstream --nocapture"
+targets = ["pg-tide-relay/tests/public_api_outbox_to_nats_e2e.rs", "pg-tide-relay/tests/common/process.rs"]
 dependencies = ["docker", "postgresql-18", "cargo-pgrx-0.18.0"]
 owner = "@grove"
 blocking = true
