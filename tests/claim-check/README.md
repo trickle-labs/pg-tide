@@ -81,7 +81,7 @@ payloads or manually garbage-collect unverified objects.
 
 The installed PostgreSQL 18 CI job executes
 `scripts/test_claim_check_review_pg18.sh` in a private, disposable cluster.
-It installs the verified 0.54.1 predecessor, upgrades to 0.54.2, and compares behavior against a fresh 0.54.2 install. It checks the configuration dump registration and publisher/relay ACLs, a legacy unowned object, an unrelated object, atomic publish,
+It installs the verified 0.54.1 predecessor, upgrades through 0.54.2 to 0.54.3, and compares behavior against a fresh 0.54.3 install. It checks the configuration dump registration and publisher/relay ACLs, a legacy unowned object, an unrelated object, atomic publish,
 two-group retention, cross-outbox reference protection, dry run, argument
 validation, marker mismatch, rollback, crash before and after commit, logical
 restore, exact surviving objects and logical storage delta. The #93 public
@@ -95,39 +95,44 @@ It does not discover unknown sessions or prevent older binaries from joining;
 database-enforced admission and an actual mixed-binary deployment regression
 remain required.
 
-## Database reader admission candidate
+## Versioned database reader admission (0.54.3)
 
-The isolated installed-extension regression additionally installs
-`reader-admission-candidate.sql` in a separate disposable database (not in
-the extension migration chain). Its protocol-v2 SQL entry points use a
-dedicated, non-login admission role and restricted deployment login roles.
-They materialize canonical row payloads, including registered claim-check
-bytes, inside the same database transaction. They do not expose a general
-privileged large-object accessor. Registry owner/marker checks reject
-unregistered or mismatched references. The legacy raw table/large-object
-and group polling interfaces are not granted to candidate readers. Group
-lease consumer IDs are scoped to the authenticated login.
+The historical `reader-admission-candidate.sql` is retained for provenance;
+never apply it manually. The 0.54.2 → 0.54.3 extension migration packages the
+reviewed SQL in the fresh-install and upgrade paths. Installation is
+transactional and does not create cluster roles, enable admission, revoke
+legacy credentials, or change reclamation. Initial EXECUTE is owner-only,
+including when owner default privileges would otherwise grant it.
 
-The regression creates distinct login sessions, demonstrates the old raw
-read path, explicitly disables the old login and drains its existing test
-session, and exercises the new SQL role. It checks denial of legacy/raw
-access, unknown readers, direct object access, extra role memberships,
-foreign lease acknowledgement, direct object grants, mismatched markers,
-unregistered object references, maintenance contention during server-side LO
-materialization, and rollback of an unsuccessful group read. It also confirms maintenance is
-still dry-run by default.
+The source review of #100 (separate from independent external review)
+identified packaging and privilege-boundary requirements:
+- The migration must succeed without a pre-existing admission role and
+  must not opt a pre-existing role into the API automatically.
+- The definer must still own the registry. The admission login and role
+  cannot have schema CREATE, direct registry access, raw canonical
+  table/partition access or the legacy poll/ack functions.
+- Private helpers remain invoker-rights; the only admitted entry points
+  return materialized payloads and bind group leases to the authenticated login.
+- The current registry lacks per-outbox authorization; scope remains global
+  trusted readers, not tenant isolation. Unowned legacy objects fail closed.
+- Byte/time budgets, trusted publisher semantics, external privileges, role
+  lifecycle and credential drain must be reviewed before online enablement.
 
-This is a global trusted reader role, **not** tenant-specific authorization:
-the ownership registry lacks original-outbox authorization metadata.
-Existing unowned claim-checks deliberately fail closed and require a
-separate upgrade/retention strategy. A real deployment must remove legacy
-credentials and drain all old sessions, verify the full privilege graph and
-external readers, and prevent old credentials being restored. No login
-role is created or disabled on real databases by this candidate. The
-current relay still uses the legacy interface; packaging and routing it
-through these SQL APIs, mixed-binary deployment tests, and independent
-review are outstanding. Passing the fixture does not authorize online or
-automatic reclamation.
+The installed regression verifies no-role fresh install and upgrade, migration
+rollback before commit, matching installed catalogs, extension membership,
+owner-only ACLs, and upgrade with a pre-existing role and default EXECUTE
+grants. The disposable fixture explicitly provisions the role and its three
+API grants, verifies an existing owned payload from 0.54.2 is readable, and
+checks denied legacy/raw access, invalid role membership, registry/schema
+privileges, cross-login acknowledgement, marker and reference errors,
+maintenance contention, lease rollback and API revocation. The previous
+ownership, logical restore and crash regressions are retained.
+
+The actual relay still uses its legacy interface. These SQL APIs are an
+opt-in foundation for future routing and are not a production enablement
+signal. Do not grant the new role in production for this review. Independent
+review, mixed-binary evidence, credential rotation/draining and rollback
+control remain gates. No automatic cleanup schedule is introduced.
 
 Remaining gates before production integration:
 - Hosted test results, including #93 real sink crash/replay evidence.

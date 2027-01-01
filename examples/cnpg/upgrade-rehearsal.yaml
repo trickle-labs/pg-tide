@@ -1,4 +1,4 @@
-# Bounded v0.54.1 -> v0.54.2 rehearsal. Apply to an existing CNPG cluster;
+# Bounded v0.54.2 -> v0.54.3 rehearsal. Apply to an existing CNPG cluster;
 # extension migration is a one-shot job, not bootstrap postInitSQL.
 apiVersion: batch/v1
 kind: Job
@@ -11,7 +11,7 @@ spec:
       restartPolicy: Never
       containers:
         - name: migrate
-          image: ghcr.io/trickle-labs/pg-tide:0.54.2
+          image: ghcr.io/trickle-labs/pg-tide:0.54.3
           command: ["sh", "-ec"]
           args:
             - >-
@@ -25,7 +25,8 @@ spec:
                   name: pg-tide-cluster-app
                   key: uri
 ---
-# During the window run at least two relay instances, upgrade one at a time.
+# Stop all prior-version relays before migration; deploy matching relays after it succeeds.
+# Do not use rolling mixed-version operation as reader-admission evidence.
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -42,7 +43,7 @@ spec:
     spec:
       containers:
         - name: relay
-          image: ghcr.io/trickle-labs/pg-tide:0.54.2
+          image: ghcr.io/trickle-labs/pg-tide:0.54.3
           args: ["run", "--metrics-addr=0.0.0.0:9090", "--drain-timeout=30"]
           env:
             - name: PG_TIDE_POSTGRES_URL

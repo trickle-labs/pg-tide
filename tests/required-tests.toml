@@ -1,5 +1,5 @@
 schema_version = 1
-inventory_version = "0.54.2"
+inventory_version = "0.54.3"
 
 [[test]]
 id = "connector-registry-pr"
@@ -210,6 +210,22 @@ max_retries = 0
 allow_local_skip = false
 flake_policy = "never-quarantine"
 evidence = ["target/extension-cleanroom/*/result.json", "target/required-tests/{id}.json"]
+
+[[test]]
+id = "claim-check-admission-pg18-pr"
+level = "pr"
+triggers = ["pull_request", "push"]
+workflow = ".github/workflows/ci.yml"
+ci_job = "public-api-nats-e2e"
+command = "bash scripts/test_claim_check_review_pg18.sh"
+targets = ["sql/pg_tide--0.54.2--0.54.3.sql", "scripts/test_claim_check_review_pg18.sh", "tests/claim-check/reader-admission-regression.sh"]
+dependencies = ["postgresql-18", "cargo-pgrx-0.18.0"]
+owner = "@grove"
+blocking = true
+max_retries = 0
+allow_local_skip = false
+flake_policy = "never-quarantine"
+evidence = ["target/required-tests/{id}.json"]
 
 [[test]]
 id = "public-api-nats-pr"

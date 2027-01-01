@@ -21,7 +21,19 @@ reader_admission_regression() {
         SELECT tide.outbox_create_if_not_exists('admission', 24, 10000, 'none');
         SELECT tide.create_consumer_group('cc-admission', 'admission', 'earliest', false);
         SELECT tide.outbox_publish_large('admission', '{\"reader\":\"verified\"}', '', 0);"
-    sql admission_db -f "$root/tests/claim-check/reader-admission-candidate.sql"
+    # A cluster role existing before upgrade must not acquire API grants.
+    # Even owner-defined default function grants cannot activate admission.
+    sql admission_db -c "ALTER DEFAULT PRIVILEGES GRANT EXECUTE ON FUNCTIONS TO tide_claim_check_reader_v2;"
+    sql admission_db -c "ALTER EXTENSION pg_tide UPDATE TO '0.54.3'"
+    sql admission_db -c "ALTER DEFAULT PRIVILEGES REVOKE EXECUTE ON FUNCTIONS FROM tide_claim_check_reader_v2;"
+    [[ $(sql admission_db -c "SELECT extversion FROM pg_extension WHERE extname='pg_tide'") == 0.54.3 ]]
+    [[ $(sql admission_db -c "SELECT NOT has_function_privilege('tide_claim_check_reader_v2',
+        'tide.claim_check_read_batch_v2(text,bigint,integer)','EXECUTE')") == t ]]
+    # Only this isolated fixture grants the operator-provisioned role access.
+    sql admission_db -c "GRANT USAGE ON SCHEMA tide TO tide_claim_check_reader_v2;
+        GRANT EXECUTE ON FUNCTION tide.claim_check_read_batch_v2(text,bigint,integer),
+          tide.claim_check_poll_group_v2(text,text,integer,integer),
+          tide.claim_check_ack_group_v2(text,text,bigint) TO tide_claim_check_reader_v2;"
     oid=$(sql admission_db -c "SELECT object_oid FROM tide.claim_check_owned_objects")
     id=$(sql admission_db -c "SELECT id FROM tide.tide_outbox_messages WHERE outbox_name='admission'")
     [[ $oid =~ ^[0-9]+$ && $id =~ ^[0-9]+$ ]]
@@ -77,6 +89,7 @@ reader_admission_regression() {
     # Real per-login access checks, not SET ROLE in an administrator session.
     expect_reader_denied cc_unknown_login "SELECT * FROM tide.claim_check_read_batch_v2('admission',0,1)"
     expect_reader_denied cc_admitted_login "SELECT payload FROM tide.tide_outbox_messages"
+    expect_reader_denied cc_admitted_login "SELECT * FROM tide.claim_check_owned_objects"
     expect_reader_denied cc_admitted_login "SELECT lo_get($oid::oid)"
     expect_reader_denied cc_admitted_login "SELECT * FROM tide.poll_outbox('cc-admission','worker',1,30)"
     expect_reader_denied cc_admitted_login "SELECT tide.claim_check_materialize_v2('{\"_cc\":true,\"oid\":\"$oid\"}')"
@@ -134,6 +147,15 @@ reader_admission_regression() {
     [[ $(cat "$work/admission-reader.log") == t ]]
     [[ $(sql admission_db -c "SELECT (tide.claim_check_reclaim()->>'referenced')::int") == 1 ]]
 
+    # Exercise the packaged entry point on a direct 0.54.3 install as well.
+    sql fresh_db -c "GRANT USAGE ON SCHEMA tide TO tide_claim_check_reader_v2;
+        GRANT EXECUTE ON FUNCTION tide.claim_check_read_batch_v2(text,bigint,integer) TO tide_claim_check_reader_v2;
+        SELECT tide.outbox_create_if_not_exists('admission-fresh',24,10000,'none');
+        SELECT tide.outbox_publish_large('admission-fresh','{\"reader\":\"fresh\"}', '', 0);"
+    [[ $(sql fresh_db -U cc_admitted_login -c \
+        "SELECT payload = '{\"reader\":\"fresh\"}'::jsonb FROM tide.claim_check_read_batch_v2('admission-fresh',0,1)") == t ]]
+    sql fresh_db -c "REVOKE EXECUTE ON FUNCTION tide.claim_check_read_batch_v2(text,bigint,integer) FROM tide_claim_check_reader_v2"
+
     # Group read materializes the payload; the lease is bound to the login,
     # not merely a caller-supplied consumer ID.
     [[ $(sql admission_db -U cc_admitted_login -c \
@@ -153,6 +175,15 @@ reader_admission_regression() {
     sql postgres -c "REVOKE pg_read_all_data FROM cc_admitted_login"
     [[ $(sql admission_db -U cc_admitted_login -c \
         "SELECT count(*) FROM tide.claim_check_read_batch_v2('admission',0,1)") == 1 ]]
+
+    # Additional direct privileges invalidate admission, even when the API
+    # itself still has EXECUTE. Test both registry and namespace isolation.
+    sql admission_db -c "GRANT SELECT ON tide.claim_check_owned_objects TO cc_admitted_login"
+    expect_reader_denied cc_admitted_login "SELECT * FROM tide.claim_check_read_batch_v2('admission',0,1)"
+    sql admission_db -c "REVOKE SELECT ON tide.claim_check_owned_objects FROM cc_admitted_login"
+    sql admission_db -c "GRANT CREATE ON SCHEMA tide TO tide_claim_check_reader_v2"
+    expect_reader_denied cc_admitted_login "SELECT * FROM tide.claim_check_read_batch_v2('admission',0,1)"
+    sql admission_db -c "REVOKE CREATE ON SCHEMA tide FROM tide_claim_check_reader_v2"
 
     # Direct object grants or a mismatched marker also invalidate the path,
     # even though the restricted login still has EXECUTE on the reader API.
@@ -175,6 +206,11 @@ reader_admission_regression() {
     expect_reader_denied cc_admitted_login "SELECT * FROM tide.claim_check_poll_group_v2('cc-admission','worker',1,30)"
     [[ $(sql admission_db -c "SELECT count(*) FROM tide.tide_consumer_leases WHERE group_name='cc-admission'") == 0 ]]
     [[ $(sql admission_db -c "SELECT (tide.claim_check_reclaim()->>'reclaimed')::int") == 0 ]]
+    # Removing API access is a reversible operator action, not a migration rollback.
+    sql admission_db -c "REVOKE EXECUTE ON FUNCTION tide.claim_check_read_batch_v2(text,bigint,integer),
+        tide.claim_check_poll_group_v2(text,text,integer,integer),
+        tide.claim_check_ack_group_v2(text,text,bigint) FROM tide_claim_check_reader_v2"
+    expect_reader_denied cc_admitted_login "SELECT * FROM tide.claim_check_read_batch_v2('admission',0,1)"
     echo "Claim-check reader admission: credential drain, restricted login, materialized reads, group lease isolation, invalid pointer rollback passed"
 }
 reader_admission_regression

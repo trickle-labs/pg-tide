@@ -325,6 +325,12 @@ pgrx::extension_sql_file!(
     requires = ["pg_tide_m_0_54_1"]
 );
 
+pgrx::extension_sql_file!(
+    "../../sql/pg_tide--0.54.2--0.54.3.sql",
+    name = "pg_tide_m_0_54_3",
+    requires = ["pg_tide_m_0_54_2"]
+);
+
 /// Extension initialization — runs once when the extension is loaded.
 #[pg_guard]
 extern "C-unwind" fn _PG_init() {

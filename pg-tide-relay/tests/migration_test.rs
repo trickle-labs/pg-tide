@@ -67,6 +67,7 @@ const V0_52_0_TO_0_53_0: &str = include_str!("../../sql/pg_tide--0.52.0--0.53.0.
 const V0_53_0_TO_0_54_0: &str = include_str!("../../sql/pg_tide--0.53.0--0.54.0.sql");
 const V0_54_0_TO_0_54_1: &str = include_str!("../../sql/pg_tide--0.54.0--0.54.1.sql");
 const V0_54_1_TO_0_54_2: &str = include_str!("../../sql/pg_tide--0.54.1--0.54.2.sql");
+const V0_54_2_TO_0_54_3: &str = include_str!("../../sql/pg_tide--0.54.2--0.54.3.sql");
 
 /// All upgrade scripts in order.
 const UPGRADES: &[(&str, &str)] = &[
@@ -125,6 +126,7 @@ const UPGRADES: &[(&str, &str)] = &[
     ("0.53.0 → 0.54.0", V0_53_0_TO_0_54_0),
     ("0.54.0 → 0.54.1", V0_54_0_TO_0_54_1),
     ("0.54.1 → 0.54.2", V0_54_1_TO_0_54_2),
+    ("0.54.2 → 0.54.3", V0_54_2_TO_0_54_3),
 ];
 
 async fn connect_with_retry(url: &str) -> tokio_postgres::Client {
