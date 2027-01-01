@@ -230,12 +230,11 @@ async fn public_api_outbox_to_webhook_e2e_replay() {
     }
 
     async fn replay(url: &str, from: i64, to: i64) -> std::process::Output {
-        let binary = std::env::var("PG_TIDE_RELAY_BIN")
-            .unwrap_or_else(|_| {
-                option_env!("CARGO_BIN_EXE_pg-tide")
-                    .unwrap_or("target/debug/pg-tide")
-                    .to_owned()
-            });
+        let binary = std::env::var("PG_TIDE_RELAY_BIN").unwrap_or_else(|_| {
+            option_env!("CARGO_BIN_EXE_pg-tide")
+                .unwrap_or("target/debug/pg-tide")
+                .to_owned()
+        });
         tokio::time::timeout(
             Duration::from_secs(30),
             tokio::process::Command::new(binary)
@@ -275,7 +274,11 @@ async fn public_api_outbox_to_webhook_e2e_replay() {
         .iter()
         .map(|body| body.as_array().unwrap().len())
         .collect();
-    assert_eq!(sizes, [2, 2], "CLI limit must override persisted batch size");
+    assert_eq!(
+        sizes,
+        [2, 2],
+        "CLI limit must override persisted batch size"
+    );
     let events: Vec<_> = bodies
         .iter()
         .flat_map(|body| body.as_array().unwrap())
@@ -309,7 +312,11 @@ async fn public_api_outbox_to_webhook_e2e_replay() {
         .await
         .unwrap();
     assert_eq!(row.get::<_, i64>(0), 0, "replay must not write live DLQ");
-    assert_eq!(row.get::<_, i64>(1), 0, "replay must not write live receipts");
+    assert_eq!(
+        row.get::<_, i64>(1),
+        0,
+        "replay must not write live receipts"
+    );
 
     // Pause the first replay HTTP request without blocking the live worker's
     // request. B already has the maximum; A must advance while that maximum
@@ -361,7 +368,11 @@ async fn public_api_outbox_to_webhook_e2e_replay() {
         .collect();
     assert_eq!(
         actual,
-        vec![ids[1..=2].to_vec(), ids[1..=5].to_vec(), ids[3..=4].to_vec()],
+        vec![
+            ids[1..=2].to_vec(),
+            ids[1..=5].to_vec(),
+            ids[3..=4].to_vec()
+        ],
         "replay and live publish batches must remain independently bounded"
     );
 }
