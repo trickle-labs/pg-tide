@@ -779,11 +779,8 @@ async fn crash_windows_with_real_jetstream() {
         .unwrap();
     assert_eq!(aged, 2);
     let marker = markers.path().join("partial-dlq-commit");
-    let worker = RelayProcess::start_with_hook(
-        &admin_url,
-        "e2e-a",
-        Some(("after_dlq_commit", &marker)),
-    );
+    let worker =
+        RelayProcess::start_with_hook(&admin_url, "e2e-a", Some(("after_dlq_commit", &marker)));
     barrier(&marker, "after_dlq_commit").await;
     worker.stop().await;
     assert_eq!(durable_state(&client, good_id).await, (previous, 1));
