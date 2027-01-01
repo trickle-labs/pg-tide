@@ -1157,7 +1157,6 @@ async fn worker_inner(
             .with_label_values(&[pipeline.name.as_str()])
             .set(0);
         if *stop_rx.borrow() {
-            crate::test_failpoint!("during_shutdown", &pipeline.name)?;
             break;
         }
 
@@ -1630,7 +1629,6 @@ async fn worker_inner(
                     reason = dlq_reason_label,
                 );
                 let _enter = dlq_span.enter();
-                crate::test_failpoint!("during_dlq_write", &pipeline.name)?;
                 match route_to_dlq(
                     &db,
                     &entries,
@@ -1703,6 +1701,9 @@ async fn worker_inner(
         }
     } // end loop
 
+    if *stop_rx.borrow() {
+        crate::test_failpoint!("during_shutdown", &pipeline.name)?;
+    }
     // v0.13.0: Mark pipeline as healthy=0 on worker exit.
     metrics
         .pipeline_healthy
