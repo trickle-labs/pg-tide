@@ -46,6 +46,22 @@ lease that has expired during decoding. An installed-extension regression
 pauses the actual large-object read and checks maintenance contention,
 successful decoding, lease expiration rollback and retry.
 
+The cancellation-safety follow-up arms a rollback guard before beginning
+the transaction. A cancelled poll queues rollback on the same session
+before later sequential session work can be submitted. Read statements
+are capped at 30 seconds (a stricter existing session timeout is preserved);
+this bounds a blocked server statement, not total batch execution time.
+The coordinator drops the worker future before further status work and
+does not write status through a lost ownership session. A commit already
+submitted at cancellation may succeed; no delivery checkpoint is emitted,
+and a committed group lease can expire normally. Callers must not issue
+concurrent unrelated statements on the source session.
+
+The installed PostgreSQL regression aborts a task blocked on the advisory
+fence and on the actual large-object read, retains and reuses its session,
+checks rollback and timeouts, and verifies group takeover and same-session
+retry after a decode error.
+
 This is a verification candidate, not approval for online reclamation.
 Already-running and mixed-version relay binaries that select and decode in
 separate transactions do not participate in the new fence; independently

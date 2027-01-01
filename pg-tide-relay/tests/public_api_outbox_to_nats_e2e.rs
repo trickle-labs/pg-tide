@@ -1092,3 +1092,185 @@ async fn claim_check_reader_fences_maintenance_until_decode() {
         }
     }
 }
+
+/// A retained client must be safe to reuse after aborting a real source task,
+/// including while the server is blocked in a large-object read.
+#[tokio::test]
+#[ignore = "requires installed PostgreSQL 18 extension"]
+async fn claim_check_cancelled_reader_releases_transaction() {
+    use pg_tide_relay::source::{outbox::OutboxPollerSource, Source};
+    use std::sync::Arc;
+
+    let url = std::env::var(E2E_ENV).expect("installed extension database URL");
+    let observer = connect(&url).await;
+    observer
+        .batch_execute(
+            "DROP EXTENSION IF EXISTS pg_tide CASCADE; CREATE EXTENSION pg_tide;
+             SELECT tide.outbox_create_if_not_exists('reader-cancel', 24, 10000, 'none');
+             SELECT tide.create_consumer_group('cc-cancel', 'reader-cancel', 'earliest', false);
+             SELECT tide.outbox_publish_large('reader-cancel', '{\"valid\":true}', '', 0);",
+        )
+        .await
+        .unwrap();
+    let id: i64 = observer
+        .query_one(
+            "SELECT id FROM tide.tide_outbox_messages WHERE outbox_name = 'reader-cancel'",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    let reader = Arc::new(connect(&url).await);
+    let pid: i32 = reader
+        .query_one("SELECT pg_backend_pid()", &[])
+        .await
+        .unwrap()
+        .get(0);
+    // The source's local timeout must never relax a stricter operator setting.
+    reader
+        .batch_execute("SET statement_timeout = '5s'")
+        .await
+        .unwrap();
+
+    for (lock, query_prefix) in [
+        (
+            "SELECT pg_advisory_xact_lock(hashtextextended('pg_tide:outbox:reader-cancel', 0))",
+            "SELECT pg_advisory_xact_lock%",
+        ),
+        (
+            "LOCK TABLE pg_catalog.pg_largeobject IN ACCESS EXCLUSIVE MODE",
+            "SELECT lo_get%",
+        ),
+    ] {
+        let mut source = OutboxPollerSource::new_consumer_group(
+            reader.clone(),
+            "reader-cancel",
+            "reader.cancel",
+            "cancel",
+            "cancel",
+            "cc-cancel",
+            "worker",
+            30,
+        )
+        .await
+        .unwrap();
+        let mut holder = connect(&url).await;
+        let pause = holder.transaction().await.unwrap();
+        pause.batch_execute(lock).await.unwrap();
+        let task = tokio::spawn(async move { source.poll(1).await });
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let waiting: bool = observer
+                    .query_one(
+                        "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+                         WHERE pid = $1 AND wait_event_type = 'Lock' AND query LIKE $2)",
+                        &[&pid, &query_prefix],
+                    )
+                    .await
+                    .unwrap()
+                    .get(0);
+                if waiting {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("reader did not reach the cancellation barrier");
+
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        // Keep the blocker alive. The pending server statement must time out,
+        // then the queued rollback must complete BEFORE this next command on
+        // the retained session. An abandoned or aborted transaction fails it.
+        let timeout: String = tokio::time::timeout(
+            Duration::from_secs(12),
+            reader.query_one("SHOW statement_timeout", &[]),
+        )
+        .await
+        .expect("cancelled reader did not release its session within the timeout")
+        .expect("reader session must be reusable")
+        .get(0);
+        assert_eq!(timeout, "5s");
+        let state = observer
+            .query_one(
+                "SELECT
+                    (SELECT count(*) FROM tide.tide_consumer_leases
+                     WHERE group_name = 'cc-cancel'),
+                    (SELECT count(*) FROM tide.tide_consumer_offsets
+                     WHERE group_name = 'cc-cancel'),
+                    (SELECT count(*) FROM pg_locks
+                     WHERE pid = $1 AND granted AND locktype = 'advisory')",
+                &[&pid],
+            )
+            .await
+            .unwrap();
+        assert_eq!(state.get::<_, i64>(0), 0);
+        assert_eq!(state.get::<_, i64>(1), 0);
+        assert_eq!(state.get::<_, i64>(2), 0);
+        pause.rollback().await.unwrap();
+        let report: serde_json::Value = observer
+            .query_one("SELECT tide.claim_check_reclaim()", &[])
+            .await
+            .expect("maintenance fence must be released")
+            .get(0);
+        assert_eq!(report["referenced"], 1);
+        assert_eq!(report["reclaimed"], 0);
+    }
+
+    // Take over on the *same* retained session, with a different group member.
+    let mut source = OutboxPollerSource::new_consumer_group(
+        reader.clone(),
+        "reader-cancel",
+        "reader.cancel",
+        "cancel",
+        "cancel",
+        "cc-cancel",
+        "replacement",
+        30,
+    )
+    .await
+    .unwrap();
+    let messages = source.poll(1).await.unwrap();
+    assert_eq!(messages.len(), 1);
+    assert_eq!(messages[0].payload, serde_json::json!({"valid": true}));
+    assert_eq!(messages[0].outbox_id, Some(id));
+    source.acknowledge(&messages[0]).await.unwrap();
+
+    // A malformed pointer is a decode failure, not permission to commit the
+    // newly created lease or advance the previous checkpoint.
+    observer
+        .execute(
+            "SELECT tide.outbox_publish('reader-cancel', $1::jsonb, '{}'::jsonb)",
+            &[&serde_json::json!({"_cc": true, "oid": "invalid"})],
+        )
+        .await
+        .unwrap();
+    assert!(source.poll(1).await.is_err());
+    let state = observer
+        .query_one(
+            "SELECT committed_offset,
+                (SELECT count(*) FROM tide.tide_consumer_leases
+                 WHERE group_name = 'cc-cancel')
+             FROM tide.tide_consumer_offsets WHERE group_name = 'cc-cancel'",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(state.get::<_, i64>(0), id);
+    assert_eq!(state.get::<_, i64>(1), 0);
+
+    // Repair only the disposable test fixture and retry with the same source.
+    observer
+        .execute(
+            "UPDATE tide.tide_outbox_messages SET payload = $1
+             WHERE outbox_name = 'reader-cancel' AND id > $2",
+            &[&serde_json::json!({"repaired": true}), &id],
+        )
+        .await
+        .unwrap();
+    let messages = source.poll(1).await.unwrap();
+    assert_eq!(messages.len(), 1);
+    assert_eq!(messages[0].payload, serde_json::json!({"repaired": true}));
+    source.acknowledge(&messages[0]).await.unwrap();
+}

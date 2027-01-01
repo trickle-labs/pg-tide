@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use futures_util::FutureExt;
 use tokio_postgres::Client;
 
 use crate::envelope::{AckToken, OutboxBatch, RelayMessage};
@@ -58,6 +59,10 @@ pub async fn decode_payload(
     })
 }
 
+/// The supplied session must be used sequentially: no other task may issue
+/// statements while a source poll or acknowledgement is in progress. The
+/// relay coordinator shares this session with its sink and status writes,
+/// but only uses them after polling has returned or been dropped.
 pub struct OutboxPollerSource {
     db: Arc<Client>,
     outbox_name: String,
@@ -227,39 +232,68 @@ impl super::Source for OutboxPollerSource {
 // until every claim-check byte has been copied into relay-owned memory. The
 // maintenance function takes AccessExclusive NOWAIT on the same relation.
 // Never hold this transaction across sink delivery or checkpoint advancement.
-async fn begin_outbox_read(db: &Client, outbox_name: &str) -> Result<(), RelayError> {
-    db.batch_execute("BEGIN").await?;
-    let key = outbox_fence_lock_key(outbox_name);
-    if let Err(error) = db
-        .query_one(
+// The session is shared sequentially with the sink and checkpoint code, so
+// tokio-postgres's &mut Client transaction API is not available here. Arm
+// before BEGIN is first polled, and queue rollback even on future cancellation.
+struct OutboxReadTransaction<'a> {
+    db: &'a Client,
+    armed: bool,
+}
+
+impl<'a> OutboxReadTransaction<'a> {
+    async fn begin(db: &'a Client, outbox_name: &str) -> Result<Self, RelayError> {
+        let transaction = Self { db, armed: true };
+        // A cancelled query can still be executing on the server. Bound each
+        // read statement to 30s, without relaxing a stricter session timeout.
+        // SET LOCAL effects disappear on either COMMIT or ROLLBACK.
+        db.batch_execute(
+            "BEGIN;
+             SELECT set_config('statement_timeout',
+                 CASE WHEN setting::bigint = 0 THEN '30000'
+                      ELSE least(setting::bigint, 30000)::text END, true)
+             FROM pg_settings WHERE name = 'statement_timeout'",
+        )
+        .await?;
+        let key = outbox_fence_lock_key(outbox_name);
+        db.query_one(
             "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
             &[&key],
         )
         .await
-    {
-        let _ = db.batch_execute("ROLLBACK").await;
-        return Err(RelayError::other(format!(
-            "acquire outbox fence failed: {error}"
-        )));
+        .map_err(|error| RelayError::other(format!("acquire outbox fence failed: {error}")))?;
+        Ok(transaction)
     }
-    Ok(())
+
+    async fn finish<T>(mut self, result: Result<T, RelayError>) -> Result<T, RelayError> {
+        match result {
+            Ok(value) => {
+                self.db.batch_execute("COMMIT").await?;
+                self.armed = false;
+                Ok(value)
+            }
+            Err(error) => {
+                self.db.batch_execute("ROLLBACK").await?;
+                self.armed = false;
+                Err(error)
+            }
+        }
+    }
 }
 
-async fn finish_outbox_read<T>(
-    db: &Client,
-    result: Result<T, RelayError>,
-) -> Result<T, RelayError> {
-    match result {
-        Ok(value) => {
-            if let Err(error) = db.batch_execute("COMMIT").await {
-                let _ = db.batch_execute("ROLLBACK").await;
-                return Err(error.into());
-            }
-            Ok(value)
+impl Drop for OutboxReadTransaction<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
         }
-        Err(error) => {
-            db.batch_execute("ROLLBACK").await?;
-            Err(error)
+        // tokio-postgres queues requests at first poll and processes them
+        // in that order. Poll here, not in a spawned task: a spawned
+        // rollback could race the next query on this same connection.
+        // A dropped response does not cancel an already queued request.
+        // If COMMIT was already queued, its outcome is uncertain; no
+        // checkpoint is emitted by the cancelled poll, and a committed
+        // lease can still expire normally.
+        if let Some(Err(error)) = self.db.batch_execute("ROLLBACK").now_or_never() {
+            tracing::warn!(%error, "could not queue cancelled outbox read rollback");
         }
     }
 }
@@ -271,7 +305,7 @@ async fn poll_simple_native(
     last_offset: i64,
     batch_size: i64,
 ) -> Result<Vec<RelayMessage>, RelayError> {
-    begin_outbox_read(db, outbox_name).await?;
+    let transaction = OutboxReadTransaction::begin(db, outbox_name).await?;
     let result = async {
         let rows = db
             .query(
@@ -285,7 +319,7 @@ async fn poll_simple_native(
         decode_rows(db, outbox_name, subject_template, &rows, "id").await
     }
     .await;
-    finish_outbox_read(db, result).await
+    transaction.finish(result).await
 }
 
 async fn poll_consumer_group(
@@ -295,7 +329,7 @@ async fn poll_consumer_group(
     subject_template: &str,
     batch_size: i32,
 ) -> Result<Vec<RelayMessage>, RelayError> {
-    begin_outbox_read(db, outbox_name).await?;
+    let transaction = OutboxReadTransaction::begin(db, outbox_name).await?;
     let result = async {
         let group_matches = db
             .query_opt(
@@ -338,7 +372,7 @@ async fn poll_consumer_group(
         Ok(messages)
     }
     .await;
-    let messages = finish_outbox_read(db, result).await?;
+    let messages = transaction.finish(result).await?;
     if messages.is_empty() {
         let _ = db
             .execute(
