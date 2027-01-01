@@ -282,3 +282,25 @@ BEGIN
     END IF;
 END
 $grants$;
+
+-- Configuration-table dumps must also preserve their owned sequences.
+-- Register only sequences attached to durable configuration relations.
+DO $sequence_dump$
+DECLARE seq_oid regclass;
+BEGIN
+    FOR seq_oid IN
+        SELECT DISTINCT s.oid::regclass
+        FROM pg_catalog.pg_extension e
+        JOIN pg_catalog.pg_depend d ON d.refobjid = ANY(e.extconfig)
+        JOIN pg_catalog.pg_class s ON s.oid = d.objid AND s.relkind = 'S'
+        WHERE e.extname = 'pg_tide'
+          AND d.classid = 'pg_catalog.pg_class'::regclass
+          AND d.refclassid = 'pg_catalog.pg_class'::regclass
+          AND d.deptype IN ('a', 'i')
+          AND d.refobjsubid > 0
+          AND NOT (s.oid = ANY(e.extconfig))
+    LOOP
+        PERFORM pg_catalog.pg_extension_config_dump(seq_oid, '');
+    END LOOP;
+END
+$sequence_dump$;
