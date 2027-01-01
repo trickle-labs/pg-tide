@@ -1322,26 +1322,32 @@ jobs:
       - name: Assert migration_test.rs covers current workspace version
         run: |
           CARGO_VERSION=$(grep '^version = ' Cargo.toml | head -1 | sed 's/version = "\(.*\)"/\1/')
-          # Derive the expected final UPGRADES entry from the version.
-          # Format: "X.Y-1.Z → X.Y.Z" where we compute the previous minor.
-          MAJOR=$(echo "${CARGO_VERSION}" | cut -d. -f1)
-          MINOR=$(echo "${CARGO_VERSION}" | cut -d. -f2)
-          PATCH=$(echo "${CARGO_VERSION}" | cut -d. -f3)
-          PREV_MINOR=$((MINOR - 1))
-          EXPECTED_LABEL="${MAJOR}.${PREV_MINOR}.${PATCH} → ${MAJOR}.${MINOR}.${PATCH}"
+          # Derive the predecessor from the actual forward migration, including
+          # patch releases; ignore reverse migrations from a later version.
+          shopt -s nullglob
+          PREDECESSORS=()
+          for migration in sql/pg_tide--*--"${CARGO_VERSION}".sql; do
+            predecessor=${migration#sql/pg_tide--}
+            predecessor=${predecessor%--"${CARGO_VERSION}".sql}
+            if [[ "$predecessor" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] &&
+               [[ "$predecessor" != "$CARGO_VERSION" ]] &&
+               [[ "$(printf '%s\n' "$predecessor" "$CARGO_VERSION" | sort -V | head -1)" == "$predecessor" ]]; then
+              PREDECESSORS+=("$predecessor")
+            fi
+          done
+          if [[ ${#PREDECESSORS[@]} -ne 1 ]]; then
+            echo "ERROR: expected exactly one forward migration into ${CARGO_VERSION}"
+            exit 1
+          fi
+          PREV_VERSION=${PREDECESSORS[0]}
+          EXPECTED_LABEL="${PREV_VERSION} → ${CARGO_VERSION}"
+          EXPECTED_CONST="V${PREV_VERSION//./_}_TO_${CARGO_VERSION//./_}"
+          EXPECTED_SQL="pg_tide--${PREV_VERSION}--${CARGO_VERSION}.sql"
           echo "Workspace version: ${CARGO_VERSION}"
           echo "Expected migration label: ${EXPECTED_LABEL}"
-          if ! grep -q "\"${EXPECTED_LABEL}\"" pg-tide-relay/tests/migration_test.rs; then
-            echo "ERROR: migration_test.rs does not contain the expected upgrade label:"
-            echo "  \"${EXPECTED_LABEL}\""
-            echo ""
-            echo "Add the following to the UPGRADES array in migration_test.rs:"
-            echo "  (\"${EXPECTED_LABEL}\", V$(echo ${MAJOR}_${PREV_MINOR}_0_TO_${MAJOR}_${MINOR}_0 | tr '.' '_')),"
-            echo ""
-            echo "And add the corresponding const at the top of the file:"
-            PREV_PADDED=$(echo "${CARGO_VERSION}" | sed "s/\.${MINOR}\./\.${PREV_MINOR}\./" )
-            echo "  const V$(echo ${MAJOR}_${PREV_MINOR}_0_TO_${MAJOR}_${MINOR}_0 | tr '.' '_'): &str ="
-            echo "      include_str!(\"../../sql/pg_tide--${PREV_PADDED}--${CARGO_VERSION}.sql\");"
+          if ! grep -Fq "(\"${EXPECTED_LABEL}\", ${EXPECTED_CONST})," pg-tide-relay/tests/migration_test.rs ||
+             ! grep -Fq "const ${EXPECTED_CONST}: &str = include_str!(\"../../sql/${EXPECTED_SQL}\");" pg-tide-relay/tests/migration_test.rs; then
+            echo "ERROR: migration_test.rs must register ${EXPECTED_SQL} as ${EXPECTED_LABEL}"
             exit 1
           fi
           echo "OK: migration_test.rs covers the current workspace version ${CARGO_VERSION}"
