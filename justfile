@@ -275,19 +275,10 @@ docs-serve:
 docker-build:
     docker build -t ghcr.io/trickle-labs/pg-tide:latest .
 
-# Run cargo audit using the checked-in, time-bounded advisory policy.
-# Each exception is duplicated in supply-chain/advisory-exceptions.toml with
-# owner, expiry, removal condition, and production reachability.
+# Always audit the full locked graph without blanket ignores.
 audit:
-    #!/usr/bin/env python3
-    import re, subprocess
-
-    text = open("supply-chain/advisory-exceptions.toml", encoding="utf-8").read()
-    advisories = re.findall(r'^advisory = "([^"]+)"$', text, flags=re.M)
-    subprocess.run(
-        ["cargo", "audit", *sum((["--ignore", advisory] for advisory in advisories), [])],
-        check=True,
-    )
+    python3 scripts/check_supply_chain.py --static
+    cargo audit
 
 audit-production:
     python3 scripts/check_supply_chain.py --report target/supply-chain/report.json
@@ -304,25 +295,8 @@ check-release-artifacts *ARGS:
 
 # Verify that advisory exceptions are documented, owned, and not expired.
 validate-advisory-exceptions:
-    #!/usr/bin/env python3
-    import datetime, re, sys
-
-    text = open("supply-chain/advisory-exceptions.toml", encoding="utf-8").read()
-    today = datetime.date.today()
-    failures = []
-    for advisory, expiry, production in re.findall(
-        r'advisory = "([^"]+)".*?expires = "([^"]+)".*?production_reachable = (true|false)',
-        text,
-        flags=re.S,
-    ):
-        if datetime.date.fromisoformat(expiry) < today:
-            failures.append(f"{advisory}: expired {expiry}")
-        if production == "true":
-            failures.append(f"{advisory}: marked production_reachable=true")
-    if failures:
-        print("\n".join(failures))
-        sys.exit(1)
-    print("OK: advisory exceptions are owned, current, and experimental-only.")
+    python3 scripts/check_supply_chain.py --static
+    python3 scripts/test_policy_dates.py
 
 # Run Criterion benchmarks
 bench:
