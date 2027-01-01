@@ -1,5 +1,5 @@
 schema_version = 1
-inventory_version = "0.54.1"
+inventory_version = "0.54.2"
 
 [[test]]
 id = "connector-registry-pr"

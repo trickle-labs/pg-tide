@@ -1,6 +1,6 @@
 # Version compatibility
 
-The v0.54.1 lifecycle policy is the machine-readable source of truth:
+The v0.54.2 lifecycle policy is the machine-readable source of truth:
 [`lifecycle-compatibility-v1.json`](../../../schemas/lifecycle-compatibility-v1.json).
 The checker compares this matrix with packaged migrations, required tests,
 release controls, examples, evidence, and this page.
@@ -10,6 +10,9 @@ release controls, examples, evidence, and this page.
 <!-- BEGIN LIFECYCLE MATRIX -->
 | Extension | Relay | Status | Required test |
 |---|---|---|---|
+| 0.54.2 | 0.54.2 | supported | `lifecycle-compatibility-pr` |
+| 0.54.2 | 0.54.1 | rejected | `lifecycle-compatibility-pr` |
+| 0.54.1 | 0.54.2 | rejected | `lifecycle-compatibility-pr` |
 | 0.54.1 | 0.54.1 | supported | `lifecycle-compatibility-pr` |
 | 0.51.0 | 0.51.0 | supported | `lifecycle-adjacent-pr` |
 | 0.51.0 | 0.52.0 | supported | `lifecycle-compatibility-pr` |
@@ -51,3 +54,26 @@ then run `ALTER EXTENSION pg_tide UPDATE TO '0.54.1';` before starting the
 regressions in a disposable environment. On error before commit, retry after
 correcting the cause. After commit restore the pre-upgrade database and
 matching binaries together. The new relay requires the patch schema.
+
+
+### Patch upgrade from 0.54.1
+
+Stop publishers, live relays and bounded replay before installing the matching
+0.54.2 packages and running `ALTER EXTENSION pg_tide UPDATE TO '0.54.2';`.
+The registry starts empty; pre-upgrade objects are not inferred to be owned.
+Restart only matching relays, and do not schedule automatic reclamation.
+The migration is transactional; retry before commit, or restore the
+pre-upgrade backup and matching binaries after commit.
+
+The extension-owner-only `tide.claim_check_reclaim` maintenance API defaults
+to dry-run, examines at most 100 registry entries and returns a cursor plus
+examined, referenced, missing, mismatched, eligible, reclaimed and logical
+byte counts. Missing/mismatched entries require review. Reclamation requires
+complete quiescence of all writers, relays, replay and other large-object
+users; the confirmation flag alone is not proof of quiescence. Use one bounded
+transaction per batch with a statement timeout and record the returned
+counts and cursor. Separate database storage monitoring from logical bytes
+reclaimed; actual heap space recovery depends on PostgreSQL vacuum. There
+is no automatic cleanup schedule. Restore the full database including large
+objects, comments, registry data and role ownership; do not adopt legacy
+objects based on payload references.

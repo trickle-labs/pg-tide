@@ -599,6 +599,18 @@ jobs:
       - name: Init pgrx with system PostgreSQL 18
         run: cargo pgrx init --pg18 /usr/lib/postgresql/18/bin/pg_config
 
+      - name: Install verified 0.54.1 predecessor for claim-check upgrade
+        run: |
+          sudo chown -R "$(id -u):$(id -g)" \
+            /usr/share/postgresql/18/extension \
+            /usr/lib/postgresql/18/lib
+          git fetch --no-tags --depth=1 origin e4edc05e9d60792be64002de9b3d5584916ce2ed
+          git worktree add --detach "$RUNNER_TEMP/pg-tide-0541" FETCH_HEAD
+          (
+            cd "$RUNNER_TEMP/pg-tide-0541"
+            cargo pgrx install --package pg-tide-ext --pg-config /usr/lib/postgresql/18/bin/pg_config
+          )
+
       - name: Install pg_tide into system PostgreSQL 18
         run: |
           sudo chown -R "$(id -u):$(id -g)" \
@@ -620,8 +632,10 @@ jobs:
       - name: Verify heap restore and PITR before checkpoint advancement
         run: bash scripts/test_restore_pg18.sh
 
-      - name: Verify claim-check ownership review candidate on installed PostgreSQL 18
-        run: bash scripts/test_claim_check_review_pg18.sh
+      - name: Verify versioned claim-check migration on installed PostgreSQL 18
+        run: |
+          cp sql/pg_tide--0.54.1--0.54.2.sql /usr/share/postgresql/18/extension/
+          bash scripts/test_claim_check_review_pg18.sh
 
       - name: Run public API outbox → NATS JetStream E2E
         env:
