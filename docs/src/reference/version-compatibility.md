@@ -1,6 +1,6 @@
 # Version compatibility
 
-The v0.54.3 lifecycle policy is the machine-readable source of truth:
+The v0.54.4 lifecycle policy is the machine-readable source of truth:
 [`lifecycle-compatibility-v1.json`](../../../schemas/lifecycle-compatibility-v1.json).
 The checker compares this matrix with packaged migrations, required tests,
 release controls, examples, evidence, and this page.
@@ -10,6 +10,9 @@ release controls, examples, evidence, and this page.
 <!-- BEGIN LIFECYCLE MATRIX -->
 | Extension | Relay | Status | Required test |
 |---|---|---|---|
+| 0.54.4 | 0.54.4 | supported | `lifecycle-compatibility-pr` |
+| 0.54.4 | 0.54.3 | rejected | `lifecycle-compatibility-pr` |
+| 0.54.3 | 0.54.4 | rejected | `lifecycle-compatibility-pr` |
 | 0.54.3 | 0.54.3 | supported | `lifecycle-compatibility-pr` |
 | 0.54.3 | 0.54.2 | rejected | `lifecycle-compatibility-pr` |
 | 0.54.2 | 0.54.3 | rejected | `lifecycle-compatibility-pr` |
@@ -151,3 +154,31 @@ legacy reader interface; it does not activate database admission. Keep the
 role unprovisioned for production until reviewed relay wiring and deployment
 verification are complete. The maintenance API remains explicitly invoked,
 quiesced-only, dry-run by default. Automatic reclamation remains disabled.
+
+### Patch upgrade from 0.54.3 (opt-in reader routing)
+
+Version 0.54.4 adds server-bounded range reads and outbox-checked group
+read/acknowledge APIs. Stop all publishers, live relays and replay before
+upgrading; install matching packages and run
+`ALTER EXTENSION pg_tide UPDATE TO '0.54.4';`. The migration grants no reader
+access. Restore the pre-upgrade backup and matching binaries for rollback
+once committed. No online or automatic reclamation is enabled.
+
+The default relay continues the legacy reader protocol. In disposable
+verification deployments only, the global `--claim-check-admission` flag
+selects the restricted SQL APIs for daemon reads, group acknowledgements,
+`replay execute` and `replay preview`. Use a real restricted login with
+explicit API and necessary metadata privileges, not a privileged login or
+`SET ROLE`. The daemon checks admission before startup and each source
+checks it again; no legacy fallback is attempted. Batches are capped at
+1000, admitted group visibility must satisfy the server's 1–300 second
+limit, and group IDs must match the configured outbox. Admitted replay
+materializes only rows within the requested range and does not update the
+live checkpoint. Raw-table lag sampling is omitted in this mode.
+
+The build probe still reports protocol 1 (the default legacy reader's fence
+and cancellation capability); it is not evidence that a deployment has
+selected or enforced admission. Metadata ACL review, credentials and old
+session drain, group mapping and lease behavior, mixed-binary deployment
+and independent verification remain necessary. Do not use the flag or grant
+its role for production online reclamation while #94 is open.

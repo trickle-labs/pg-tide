@@ -5,8 +5,8 @@
   "extension": "pg_tide",
   "policy_version": "v1",
   "floor_version": "0.47.0",
-  "target_version": "0.54.3",
-  "relay_window": {"minimum": "0.53.0", "maximum": "0.54.3", "rollback_target": "0.53.0"},
+  "target_version": "0.54.4",
+  "relay_window": {"minimum": "0.53.0", "maximum": "0.54.4", "rollback_target": "0.53.0"},
   "compatibility_error_code": "PGTIDE_EXTENSION_VERSION_INCOMPATIBLE",
   "migrations": [
     {"from": "0.47.0", "to": "0.48.0", "file": "sql/pg_tide--0.47.0--0.48.0.sql", "transactional": true, "relay_mode": "stopped", "reversible": true, "reverse_file": "sql/pg_tide--0.48.0--0.47.0.sql", "recovery": "retry"},
@@ -18,9 +18,13 @@
     {"from": "0.53.0", "to": "0.54.0", "file": "sql/pg_tide--0.53.0--0.54.0.sql", "transactional": true, "relay_mode": "0.53.0-only-before-extension-update", "reversible": false, "recovery": "retry-before-commit-or-restore-after-commit"},
     {"from": "0.54.0", "to": "0.54.1", "file": "sql/pg_tide--0.54.0--0.54.1.sql", "transactional": true, "relay_mode": "stopped", "reversible": false, "recovery": "retry-before-commit-or-restore-after-commit"},
     {"from": "0.54.1", "to": "0.54.2", "file": "sql/pg_tide--0.54.1--0.54.2.sql", "transactional": true, "relay_mode": "stopped", "reversible": false, "recovery": "retry-before-commit-or-restore-after-commit"},
-    {"from": "0.54.2", "to": "0.54.3", "file": "sql/pg_tide--0.54.2--0.54.3.sql", "transactional": true, "relay_mode": "stopped", "reversible": false, "recovery": "retry-before-commit-or-restore-after-commit"}
+    {"from": "0.54.2", "to": "0.54.3", "file": "sql/pg_tide--0.54.2--0.54.3.sql", "transactional": true, "relay_mode": "stopped", "reversible": false, "recovery": "retry-before-commit-or-restore-after-commit"},
+    {"from": "0.54.3", "to": "0.54.4", "file": "sql/pg_tide--0.54.3--0.54.4.sql", "transactional": true, "relay_mode": "stopped", "reversible": false, "recovery": "retry-before-commit-or-restore-after-commit"}
   ],
   "matrix": [
+    {"extension": "0.54.4", "relay": "0.54.4", "status": "supported", "test": "lifecycle-compatibility-pr"},
+    {"extension": "0.54.4", "relay": "0.54.3", "status": "rejected", "test": "lifecycle-compatibility-pr"},
+    {"extension": "0.54.3", "relay": "0.54.4", "status": "rejected", "test": "lifecycle-compatibility-pr"},
     {"extension": "0.54.3", "relay": "0.54.3", "status": "supported", "test": "lifecycle-compatibility-pr"},
     {"extension": "0.54.3", "relay": "0.54.2", "status": "rejected", "test": "lifecycle-compatibility-pr"},
     {"extension": "0.54.2", "relay": "0.54.3", "status": "rejected", "test": "lifecycle-compatibility-pr"},
@@ -47,5 +51,5 @@
     {"id": "lifecycle-adjacent-pr", "targets": ["scripts/package_extension.sh", "scripts/catalog_snapshot.py", "sql", "pg-tide-relay/tests/migration_test.rs"]},
     {"id": "claim-check-admission-pg18-pr", "targets": ["sql/pg_tide--0.54.2--0.54.3.sql", "scripts/test_claim_check_review_pg18.sh", "tests/claim-check/reader-admission-regression.sh"]}
   ],
-  "version_alignment": {"workspace": "Cargo.toml", "controls": ["pg_tide.control", "pg-tide-ext/pg_tide.control"], "chart": "helm/pg-tide/Chart.yaml", "examples": ["examples/cnpg/cluster.yaml", "examples/cnpg/cluster-image-volume.yaml", "examples/cnpg/upgrade-rehearsal.yaml"], "evidence": "release-evidence/v0.54.3-index.json"}
+  "version_alignment": {"workspace": "Cargo.toml", "controls": ["pg_tide.control", "pg-tide-ext/pg_tide.control"], "chart": "helm/pg-tide/Chart.yaml", "examples": ["examples/cnpg/cluster.yaml", "examples/cnpg/cluster-image-volume.yaml", "examples/cnpg/upgrade-rehearsal.yaml"], "evidence": "release-evidence/v0.54.4-index.json"}
 }

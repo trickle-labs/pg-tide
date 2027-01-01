@@ -31,7 +31,7 @@
 
 mod common;
 
-use common::process::RelayProcess;
+use common::process::{relay_binary, RelayProcess};
 use std::time::Duration;
 
 use futures_util::StreamExt;
@@ -585,7 +585,7 @@ async fn crash_windows_with_real_jetstream() {
     let resume = markers.path().join("resume");
     let bound = previous.to_string();
     let start_replay = || {
-        tokio::process::Command::new(std::env::var("PG_TIDE_E2E_RELAY_BIN").unwrap())
+        tokio::process::Command::new(relay_binary())
             .args([
                 "--postgres-url",
                 &admin_url,
@@ -898,7 +898,7 @@ async fn crash_windows_with_real_jetstream() {
     let bound = claim_id.to_string();
     let status = tokio::time::timeout(
         Duration::from_secs(30),
-        tokio::process::Command::new(std::env::var("PG_TIDE_E2E_RELAY_BIN").unwrap())
+        tokio::process::Command::new(relay_binary())
             .args([
                 "--postgres-url",
                 &admin_url,
@@ -1273,4 +1273,292 @@ async fn claim_check_cancelled_reader_releases_transaction() {
     assert_eq!(messages.len(), 1);
     assert_eq!(messages[0].payload, serde_json::json!({"repaired": true}));
     source.acknowledge(&messages[0]).await.unwrap();
+}
+
+/// Real restricted login, coordinator delivery, group acknowledgement and
+/// bounded replay. The fixture supplies only explicit API/metadata grants.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires installed PostgreSQL 18 extension and disposable CI database"]
+async fn admitted_reader_live_and_bounded_replay() {
+    use pg_tide_relay::source::{outbox::OutboxPollerSource, Source};
+    use std::sync::Arc;
+    use testcontainers::runners::AsyncRunner;
+    use testcontainers::ImageExt;
+
+    let admin_url = std::env::var(E2E_ENV).expect("installed extension database URL");
+    let (scheme, rest) = admin_url.split_once("://").expect("URL scheme");
+    let (_, host_db) = rest.rsplit_once('@').expect("test database credentials");
+    let reader_url = format!("{scheme}://cc_relay_fixture:fixture-only@{host_db}");
+    let admin = connect(&admin_url).await;
+    admin
+        .batch_execute(
+            "DROP EXTENSION IF EXISTS pg_tide CASCADE; CREATE EXTENSION pg_tide;
+             CREATE ROLE tide_claim_check_reader_v2 NOLOGIN;
+             CREATE ROLE cc_relay_fixture LOGIN PASSWORD 'fixture-only';
+             GRANT tide_claim_check_reader_v2 TO cc_relay_fixture;
+             GRANT USAGE ON SCHEMA tide TO tide_claim_check_reader_v2;
+             GRANT EXECUTE ON FUNCTION
+                 tide.claim_check_read_range_v2(text,bigint,bigint,integer),
+                 tide.claim_check_poll_group_for_outbox_v2(text,text,text,integer,integer),
+                 tide.claim_check_ack_group_for_outbox_v2(text,text,text,bigint)
+                 TO tide_claim_check_reader_v2;
+             GRANT SELECT ON tide.relay_outbox_config, tide.relay_dlq,
+                 tide.relay_tenant_grants TO tide_claim_check_reader_v2;
+             GRANT SELECT, INSERT, UPDATE ON tide.relay_consumer_offsets,
+                 tide.relay_runtime_status TO tide_claim_check_reader_v2;
+             SELECT tide.outbox_create_if_not_exists('orders', 24, 10000, 'none');
+             SELECT tide.create_consumer_group('admitted-group', 'orders', 'earliest', false);",
+        )
+        .await
+        .unwrap();
+
+    let nats = testcontainers::GenericImage::new("nats", "2.11.0")
+        .with_exposed_port(testcontainers::core::ContainerPort::Tcp(4222))
+        .with_cmd(["-js"])
+        .start()
+        .await
+        .unwrap();
+    let nats_port = nats.get_host_port_ipv4(4222).await.unwrap();
+    let nats_url = format!("nats://127.0.0.1:{nats_port}");
+    let js = async_nats::jetstream::new(connect_nats_with_retry(&nats_url).await);
+    js.create_stream(async_nats::jetstream::stream::Config {
+        name: STREAM.to_string(),
+        subjects: vec!["orders.>".to_string()],
+        duplicate_window: Duration::from_secs(120),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let config = serde_json::json!({
+        "name": "orders-nats",
+        "outbox": "orders",
+        "sink_type": "nats",
+        "config": {"url": nats_url, "allow_insecure": true, "subject": SUBJECT},
+        "batch_size": 50
+    });
+    admin
+        .execute("SELECT tide.relay_set_outbox_v2($1::jsonb)", &[&config])
+        .await
+        .unwrap();
+
+    // Payload that would be misinterpreted by a second pointer decode.
+    let payload = serde_json::json!({"_cc":true,"oid":"application-data","reader":"admitted"});
+    admin
+        .execute(
+            "SELECT tide.outbox_publish_large('orders', $1::jsonb, '', 0)",
+            &[&payload],
+        )
+        .await
+        .unwrap();
+    let id: i64 = admin
+        .query_one(
+            "SELECT id FROM tide.tide_outbox_messages WHERE outbox_name='orders'",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+
+    let reader = Arc::new(connect(&reader_url).await);
+    let hidden: i64 = reader
+        .query_one(
+            "SELECT count(*) FROM tide.relay_outbox_config WHERE name='orders-nats' AND enabled",
+            &[],
+        )
+        .await
+        .expect("catalog ACL must permit the RLS-filtered query")
+        .get(0);
+    assert_eq!(
+        hidden, 0,
+        "pipeline must be hidden before tenant authorization"
+    );
+    admin
+        .batch_execute("SELECT tide.relay_grant_tenant('default', 'cc_relay_fixture')")
+        .await
+        .unwrap();
+    let visible: i64 = reader
+        .query_one(
+            "SELECT count(*) FROM tide.relay_outbox_config WHERE name='orders-nats' AND enabled",
+            &[],
+        )
+        .await
+        .expect("admitted login must be able to discover the authorized pipeline")
+        .get(0);
+    assert_eq!(visible, 1, "tenant authorization must expose the pipeline");
+    assert!(reader
+        .query("SELECT payload FROM tide.tide_outbox_messages", &[])
+        .await
+        .is_err());
+    let mut rejected = OutboxPollerSource::new_simple_native(
+        Arc::new(connect(&admin_url).await),
+        "orders",
+        SUBJECT,
+        "reject",
+        "orders-nats",
+    )
+    .await
+    .unwrap();
+    assert!(rejected.enable_reader_admission().await.is_err());
+    assert!(
+        rejected.poll(1).await.is_err(),
+        "no fallback after admission failure"
+    );
+    drop(rejected);
+
+    let daemon = RelayProcess::start_admitted(&reader_url, "e2e-a");
+    let delivered = receive(&js, "admitted-delivery", 1, Duration::from_secs(20)).await;
+    assert_eq!(delivered.len(), 1, "admitted daemon did not deliver");
+    let envelope: serde_json::Value = serde_json::from_slice(&delivered[0].payload).unwrap();
+    assert_eq!(envelope["payload"], payload);
+    assert_eq!(envelope["dedup_key"], format!("outbox_orders:{id}:0"));
+    assert_eq!(wait_for_offset(&admin, id).await, id);
+    daemon.stop().await;
+
+    let mut group = OutboxPollerSource::new_consumer_group(
+        reader.clone(),
+        "orders",
+        SUBJECT,
+        "admitted",
+        "admitted-group",
+        "admitted-group",
+        "member",
+        30,
+    )
+    .await
+    .unwrap();
+    group.enable_reader_admission().await.unwrap();
+    let messages = group.poll(1).await.unwrap();
+    assert_eq!(messages[0].payload, payload);
+    group.acknowledge(&messages[0]).await.unwrap();
+    let committed: i64 = admin
+        .query_one(
+            "SELECT min(committed_offset) FROM tide.tide_consumer_offsets WHERE group_name='admitted-group'",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(committed, id);
+
+    // A later invalid claim-check must not be decoded by a bounded replay.
+    admin
+        .execute(
+            "SELECT tide.outbox_publish('orders', $1::jsonb, '{}'::jsonb)",
+            &[&serde_json::json!({"_cc":true,"oid":"invalid"})],
+        )
+        .await
+        .unwrap();
+    let mut replay = tokio::process::Command::new(relay_binary());
+    let bound = id.to_string();
+    replay
+        .args([
+            "--postgres-url",
+            &reader_url,
+            "--claim-check-admission",
+            "replay",
+            "execute",
+            "--pipeline",
+            "orders-nats",
+            "--from-id",
+            &bound,
+            "--to-id",
+            &bound,
+            "--batch-size",
+            "50",
+        ])
+        .kill_on_drop(true);
+    let result = tokio::time::timeout(Duration::from_secs(30), replay.output())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "replay failed ({}): stdout: {}; stderr: {}",
+        result.status,
+        String::from_utf8_lossy(&result.stdout),
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert_eq!(wait_for_offset(&admin, id).await, id);
+    let mut stream = js.get_stream(STREAM).await.unwrap();
+    assert_eq!(stream.info().await.unwrap().state.messages, 1);
+
+    // A cancelled admitted read queues rollback on the retained connection.
+    let mut blocked = OutboxPollerSource::new_simple_native(
+        reader.clone(),
+        "orders",
+        SUBJECT,
+        "cancel",
+        "orders-nats",
+    )
+    .await
+    .unwrap();
+    blocked.enable_reader_admission().await.unwrap();
+    blocked.configure_bounded_replay(id, id).unwrap();
+    let pid: i32 = reader
+        .query_one("SELECT pg_backend_pid()", &[])
+        .await
+        .unwrap()
+        .get(0);
+    let mut holder = connect(&admin_url).await;
+    let pause = holder.transaction().await.unwrap();
+    pause
+        .batch_execute("LOCK TABLE pg_catalog.pg_largeobject IN ACCESS EXCLUSIVE MODE")
+        .await
+        .unwrap();
+    let poll = tokio::spawn(async move { blocked.poll(1).await });
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let waiting: bool = admin
+                .query_one(
+                    "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE pid=$1
+                     AND wait_event_type='Lock' AND query LIKE '%claim_check_read_range_v2%')",
+                    &[&pid],
+                )
+                .await
+                .unwrap()
+                .get(0);
+            if waiting {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("admitted read did not reach decode barrier");
+    let error = admin
+        .query_one("SELECT tide.claim_check_reclaim()", &[])
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error.code(),
+        Some(&tokio_postgres::error::SqlState::LOCK_NOT_AVAILABLE)
+    );
+    poll.abort();
+    assert!(poll.await.unwrap_err().is_cancelled());
+    pause.rollback().await.unwrap();
+    let one: i32 = tokio::time::timeout(Duration::from_secs(15), reader.query_one("SELECT 1", &[]))
+        .await
+        .unwrap()
+        .unwrap()
+        .get(0);
+    assert_eq!(one, 1);
+
+    // Only admitted range data is previewed, and the second malformed row
+    // outside the bound cannot make the preview fail.
+    let rows = pg_tide_relay::source::outbox::read_admitted_preview(&reader, "orders", id, id, 50)
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].get::<_, serde_json::Value>("payload"), payload);
+
+    drop(group);
+    drop(reader);
+    admin
+        .batch_execute(
+            "DROP EXTENSION pg_tide CASCADE;
+             DROP OWNED BY cc_relay_fixture, tide_claim_check_reader_v2;
+             DROP ROLE cc_relay_fixture, tide_claim_check_reader_v2;",
+        )
+        .await
+        .unwrap();
 }

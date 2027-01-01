@@ -144,3 +144,16 @@ Remaining gates before production integration:
 - Independent Extension clean room and Security workflows.
 
 The issue remains open until these gates are met.
+
+## Opt-in relay routing (0.54.4)
+
+The adjacent migration adds server-bounded range and outbox-checked group
+APIs without touching previous migration files. The installed regression
+checks extension ownership, fresh/upgrade parity, rollback, default ACLs,
+bounded reads with an invalid out-of-range pointer and group mapping.
+The dedicated NATS E2E runs the actual relay using a restricted test login,
+checks materialized application data, a live checkpoint, group acknowledgement,
+bounded replay and cancellation on a retained connection. The default relay
+remains legacy; the flag is for disposable verification only. No role or
+reclamation is activated by installation. Mixed binaries, independent review,
+metadata privileges and the two outstanding workflows are still gates.

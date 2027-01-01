@@ -65,6 +65,10 @@ pub struct Cli {
     #[arg(long)]
     pub claim_check_reader_protocol: bool,
 
+    /// Opt in to versioned database reader admission (no legacy fallback).
+    #[arg(long, global = true)]
+    pub claim_check_admission: bool,
+
     /// Operator output format.
     #[arg(long = "output", global = true, value_enum, default_value_t = OutputFormat::Text)]
     pub output_format: OutputFormat,

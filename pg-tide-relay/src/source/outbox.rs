@@ -78,6 +78,8 @@ pub struct OutboxPollerSource {
     consumer_group: Option<ConsumerGroupConfig>,
     last_offset: i64,
     replay_mode: bool,
+    replay_through: Option<i64>,
+    reader_admission: bool,
 }
 
 pub struct ConsumerGroupConfig {
@@ -108,6 +110,8 @@ impl OutboxPollerSource {
             consumer_group: None,
             last_offset,
             replay_mode: false,
+            replay_through: None,
+            reader_admission: false,
         })
     }
 
@@ -138,7 +142,27 @@ impl OutboxPollerSource {
             }),
             last_offset: 0,
             replay_mode: false,
+            replay_through: None,
+            reader_admission: false,
         })
+    }
+
+    /// Explicit opt-in. Verify the authenticated session can call the bounded
+    /// reader before polling. Never fall back to the legacy interface.
+    pub async fn enable_reader_admission(&mut self) -> Result<(), RelayError> {
+        self.reader_admission = true;
+        let transaction = OutboxReadTransaction::begin(&self.db, &self.outbox_name).await?;
+        let result = self
+            .db
+            .query_one(
+                "SELECT count(*) FROM tide.claim_check_read_range_v2($1, 0, 0, 1)",
+                &[&self.outbox_name],
+            )
+            .await
+            .map(|_| ())
+            .map_err(RelayError::from);
+        transaction.finish(result).await?;
+        Ok(())
     }
 }
 
@@ -163,6 +187,11 @@ impl super::Source for OutboxPollerSource {
                 reason: "replay does not support consumer-group sources".to_string(),
             });
         }
+        if self.reader_admission && self.replay_through.is_none() {
+            return Err(RelayError::other(
+                "admitted replay requires an explicit upper bound",
+            ));
+        }
         if from_offset < 0 {
             return Err(RelayError::InvalidConfig {
                 name: self.pipeline_id.clone(),
@@ -170,11 +199,79 @@ impl super::Source for OutboxPollerSource {
             });
         }
         self.replay_mode = true;
-        self.last_offset = from_offset.saturating_sub(1);
+        self.last_offset = from_offset.saturating_sub(1).max(0);
         Ok(())
     }
 
+    fn configure_bounded_replay(
+        &mut self,
+        from_offset: i64,
+        through_offset: i64,
+    ) -> Result<(), RelayError> {
+        if from_offset < 0 || through_offset < from_offset {
+            return Err(RelayError::other("invalid bounded replay range"));
+        }
+        self.replay_through = Some(through_offset);
+        self.configure_replay(from_offset)
+    }
+
     async fn poll(&mut self, batch_size: i64) -> Result<Vec<RelayMessage>, RelayError> {
+        if self.reader_admission {
+            if self.replay_mode && self.replay_through.is_none() {
+                return Err(RelayError::other(
+                    "admitted replay requires an explicit upper bound",
+                ));
+            }
+            if batch_size < 1 {
+                return Err(RelayError::other(
+                    "admitted reader batch size must be positive",
+                ));
+            }
+            let limit = batch_size.min(1000) as i32;
+            let transaction = OutboxReadTransaction::begin(&self.db, &self.outbox_name).await?;
+            let result = async {
+                let (rows, id_column) = if let Some(group) = &self.consumer_group {
+                    let rows = self
+                        .db
+                        .query(
+                            "SELECT * FROM tide.claim_check_poll_group_for_outbox_v2($1,$2,$3,$4,$5)",
+                            &[
+                                &self.outbox_name,
+                                &group.group_name,
+                                &group.consumer_id,
+                                &limit,
+                                &group.visibility_seconds,
+                            ],
+                        )
+                        .await?;
+                    (rows, "outbox_id")
+                } else {
+                    let through = self.replay_through.unwrap_or(i64::MAX);
+                    let rows = self
+                        .db
+                        .query(
+                            "SELECT * FROM tide.claim_check_read_range_v2($1,$2,$3,$4)",
+                            &[&self.outbox_name, &self.last_offset, &through, &limit],
+                        )
+                        .await?;
+                    (rows, "id")
+                };
+                decode_rows(
+                    &self.db,
+                    &self.outbox_name,
+                    &self.subject_template,
+                    &rows,
+                    id_column,
+                    true,
+                )
+                .await
+            }
+            .await;
+            return transaction
+                .finish(result)
+                .await
+                .map_err(admitted_read_error);
+        }
         if let Some(group) = &self.consumer_group {
             poll_consumer_group(
                 &self.db,
@@ -199,12 +296,32 @@ impl super::Source for OutboxPollerSource {
     async fn acknowledge(&mut self, last_message: &RelayMessage) -> Result<(), RelayError> {
         if let AckToken::OutboxOffset(offset) = &last_message.ack_token {
             if let Some(group) = &self.consumer_group {
-                self.db
-                    .execute(
-                        "SELECT tide.ack_outbox_lease($1, $2, $3)",
-                        &[&group.group_name, &group.consumer_id, offset],
-                    )
-                    .await?;
+                if self.reader_admission {
+                    let transaction =
+                        OutboxReadTransaction::begin(&self.db, &self.outbox_name).await?;
+                    let result = self
+                        .db
+                        .execute(
+                            "SELECT tide.claim_check_ack_group_for_outbox_v2($1,$2,$3,$4)",
+                            &[
+                                &self.outbox_name,
+                                &group.group_name,
+                                &group.consumer_id,
+                                offset,
+                            ],
+                        )
+                        .await
+                        .map(|_| ())
+                        .map_err(RelayError::from);
+                    transaction.finish(result).await?;
+                } else {
+                    self.db
+                        .execute(
+                            "SELECT tide.ack_outbox_lease($1, $2, $3)",
+                            &[&group.group_name, &group.consumer_id, offset],
+                        )
+                        .await?;
+                }
             } else {
                 if !self.replay_mode {
                     update_simple_offset(
@@ -303,6 +420,48 @@ impl Drop for OutboxReadTransaction<'_> {
     }
 }
 
+// Reject a revoked/malformed admission request as a permanent source error,
+// rather than retrying it indefinitely or treating it as an empty batch.
+fn admitted_read_error(error: RelayError) -> RelayError {
+    let permanent = error.as_postgres_error().is_some_and(|postgres| {
+        matches!(
+            postgres.code().map(|state| state.code()),
+            Some("42501" | "22023" | "22021" | "22P02" | "25001" | "42883" | "42P01")
+        )
+    });
+    if permanent {
+        RelayError::SourceDecode {
+            src: "outbox".to_string(),
+            reason: format!("database reader admission rejected: {error}"),
+        }
+    } else {
+        error
+    }
+}
+
+/// Read one bounded preview without a raw-table or LO query.
+pub async fn read_admitted_preview(
+    db: &Client,
+    outbox_name: &str,
+    from_id: i64,
+    to_id: i64,
+    limit: i32,
+) -> Result<Vec<tokio_postgres::Row>, RelayError> {
+    if from_id < 0 || to_id < from_id || !(1..=1000).contains(&limit) {
+        return Err(RelayError::other("invalid admitted preview range or limit"));
+    }
+    let after = from_id.saturating_sub(1).max(0);
+    let transaction = OutboxReadTransaction::begin(db, outbox_name).await?;
+    let result = db
+        .query(
+            "SELECT * FROM tide.claim_check_read_range_v2($1,$2,$3,$4)",
+            &[&outbox_name, &after, &to_id, &limit],
+        )
+        .await
+        .map_err(RelayError::from);
+    transaction.finish(result).await
+}
+
 async fn poll_simple_native(
     db: &Client,
     outbox_name: &str,
@@ -321,7 +480,7 @@ async fn poll_simple_native(
                 &[&outbox_name, &last_offset, &batch_size],
             )
             .await?;
-        decode_rows(db, outbox_name, subject_template, &rows, "id").await
+        decode_rows(db, outbox_name, subject_template, &rows, "id", false).await
     }
     .await;
     transaction.finish(result).await
@@ -357,7 +516,8 @@ async fn poll_consumer_group(
                 ],
             )
             .await?;
-        let messages = decode_rows(db, outbox_name, subject_template, &rows, "outbox_id").await?;
+        let messages =
+            decode_rows(db, outbox_name, subject_template, &rows, "outbox_id", false).await?;
         if !rows.is_empty() {
             let lease_valid: bool = db
                 .query_one(
@@ -395,6 +555,7 @@ async fn decode_rows(
     subject_template: &str,
     rows: &[tokio_postgres::Row],
     id_column: &str,
+    materialized: bool,
 ) -> Result<Vec<RelayMessage>, RelayError> {
     let logical_name = format!("outbox_{outbox_name}");
     let mut messages = Vec::new();
@@ -403,7 +564,19 @@ async fn decode_rows(
         let payload: serde_json::Value = row.try_get("payload")?;
         let headers: Option<serde_json::Value> = row.try_get("headers")?;
         let created_at: Option<chrono::DateTime<chrono::Utc>> = row.try_get("created_at")?;
-        let batch = decode_payload(&payload, db, outbox_name, id, true).await?;
+        // The admitted API already resolved the reference. Reinterpreting
+        // application data as a claim-check pointer would perform a raw read.
+        let batch = if materialized {
+            OutboxBatch {
+                outbox_id: id,
+                refresh_id: None,
+                is_full_refresh: false,
+                inserted: vec![payload],
+                deleted: vec![],
+            }
+        } else {
+            decode_payload(&payload, db, outbox_name, id, true).await?
+        };
         let mut batch_messages = batch.into_messages(&logical_name, subject_template);
         for message in &mut batch_messages {
             message.outbox_name = Some(outbox_name.to_string());

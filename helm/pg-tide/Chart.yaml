@@ -5,8 +5,8 @@ description: >
   inboxes with NATS JetStream, Apache Kafka, PostgreSQL inboxes, and HTTPS
   webhooks.
 type: application
-version: 0.54.3
-appVersion: "0.54.3"
+version: 0.54.4
+appVersion: "0.54.4"
 home: https://github.com/trickle-labs/pg-tide
 sources:
   - https://github.com/trickle-labs/pg-tide
