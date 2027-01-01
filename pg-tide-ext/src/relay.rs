@@ -227,9 +227,41 @@ fn relay_set_outbox_v2_impl(config: pgrx::JsonB) -> Result<(), PgTideError> {
         return Err(PgTideError::OutboxNotFound(outbox.to_string()));
     }
 
+    let mut source = serde_json::json!({"outbox": outbox});
+    if let Some(group) = obj.get("consumer_group") {
+        let group = group
+            .as_str()
+            .filter(|name| !name.is_empty())
+            .ok_or_else(|| PgTideError::InvalidArgument("invalid consumer_group".into()))?;
+        let consumer = obj["consumer_id"]
+            .as_str()
+            .filter(|name| !name.is_empty())
+            .ok_or_else(|| PgTideError::InvalidArgument("consumer_id is required".into()))?;
+        let visibility = match obj.get("visibility_seconds") {
+            None => 30,
+            Some(value) => value
+                .as_i64()
+                .filter(|n| (1..=i64::from(i32::MAX)).contains(n))
+                .ok_or_else(|| PgTideError::InvalidArgument("invalid visibility_seconds".into()))?,
+        };
+        let exists = Spi::get_one_with_args::<bool>(
+            "SELECT EXISTS(SELECT 1 FROM tide.tide_consumer_groups
+             WHERE group_name = $1 AND outbox_name = $2)",
+            &[group.into(), outbox.into()],
+        )
+        .map_err(|error| PgTideError::SpiError(error.to_string()))?;
+        if exists != Some(true) {
+            return Err(PgTideError::InvalidArgument(
+                "unknown group for outbox".into(),
+            ));
+        }
+        source["consumer_group"] = serde_json::json!(group);
+        source["consumer_id"] = serde_json::json!(consumer);
+        source["visibility_seconds"] = serde_json::json!(visibility);
+    }
     let mut full_config = serde_json::json!({
         "source_type": source_type,
-        "source": { "outbox": outbox },
+        "source": source,
         "sink_type": sink_type,
         "sink": sink_config,
         "batch_size": batch_size,

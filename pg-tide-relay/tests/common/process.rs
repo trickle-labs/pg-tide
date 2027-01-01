@@ -8,6 +8,14 @@ pub struct RelayProcess {
 
 impl RelayProcess {
     pub fn start(database_url: &str, relay_group: &str) -> Self {
+        Self::start_with_hook(database_url, relay_group, None)
+    }
+
+    pub fn start_with_hook(
+        database_url: &str,
+        relay_group: &str,
+        hook: Option<(&str, &std::path::Path)>,
+    ) -> Self {
         let binary = std::env::var("PG_TIDE_E2E_RELAY_BIN")
             .or_else(|_| std::env::var("PG_TIDE_RELAY_BIN"))
             .unwrap_or_else(|_| {
@@ -17,7 +25,13 @@ impl RelayProcess {
             });
         let metrics_addr = std::env::var("PG_TIDE_BENCH_METRICS_ADDR")
             .unwrap_or_else(|_| "127.0.0.1:19090".to_string());
-        let child = Command::new(&binary)
+        let mut command = Command::new(&binary);
+        if let Some((point, marker)) = hook {
+            command
+                .env("PG_TIDE_FAILPOINT", point)
+                .env("PG_TIDE_FAILPOINT_READY", marker);
+        }
+        let child = command
             .args([
                 "--postgres-url",
                 database_url,
@@ -34,6 +48,16 @@ impl RelayProcess {
             .spawn()
             .unwrap_or_else(|error| panic!("start relay binary {binary}: {error}"));
         Self { child: Some(child) }
+    }
+
+    #[cfg(feature = "test-failpoints")]
+    pub fn request_shutdown(&self) {
+        let pid = self.child.as_ref().unwrap().id().to_string();
+        assert!(Command::new("kill")
+            .args(["-TERM", &pid])
+            .status()
+            .unwrap()
+            .success());
     }
 
     pub async fn stop(mut self) {

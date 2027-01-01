@@ -1,159 +1,60 @@
-# Runbook: DLQ Replay
+# Recover a failed delivery
 
-**Applies to:** pg-tide relay v0.13.0+  
-**Scope:** How to drain a flooded dead-letter queue (DLQ), requeue messages
-for retry, and monitor progress.
+Use matching 0.54.1 packages and a role permitted to manage the DLQ. Before
+requesting another attempt, correct the destination failure, verify the
+current destination and confirm that downstream processing deduplicates by
+event identity. A restart after delivery can repeat the same event.
 
----
-
-## What the DLQ Is
-
-When a message cannot be delivered after exhausting retries (permanent error
-or circuit breaker open), pg-tide writes it to `tide.relay_dlq`. DLQ insertion
-is atomic for the complete failed batch: the source checkpoint advances only
-after every row is durable or already present under its idempotency key.
+## Inspect the entry
 
 ```sql
--- Count DLQ entries per pipeline:
-SELECT   pipeline_name, error_kind, COUNT(*) AS entries
-FROM     tide.relay_dlq
-GROUP BY pipeline_name, error_kind
-ORDER BY entries DESC;
+SELECT id, pipeline_name, dedup_key, sink_name, error_kind, last_failed_at,
+       attempt_count, retry_envelope IS NOT NULL AS can_retry,
+       retry_requested_at, retried_at, resolved, resolved_at, resolved_by
+FROM tide.relay_dlq
+WHERE pipeline_name = 'my-pipeline'
+ORDER BY last_failed_at DESC LIMIT 20;
 ```
 
----
+Rows from earlier versions retain their original payload and failure history.
+They lack the complete envelope needed to reproduce routing and identity. Use
+a bounded replay from retained source rows when possible. If no source is
+available, keep the entry unresolved for manual reconciliation.
 
-## Step 1 — Identify the Root Cause
+## Request a retry
 
-Before requeuing, understand _why_ messages landed in the DLQ:
+Use one of the following methods for an eligible unresolved entry. Replace
+the example key with the exact value from inspection.
 
 ```sql
--- Inspect recent DLQ entries for a pipeline:
-SELECT id, event_id, error_kind, error_message, failed_at
-FROM   tide.relay_dlq
-WHERE  pipeline_name = 'my-pipeline'
-ORDER  BY failed_at DESC
-LIMIT  20;
+SELECT tide.dlq_requeue('my-pipeline', 'outbox_orders:42:0');
 ```
-
-Common `error_kind` values:
-
-| Kind | Meaning | Resolution |
-|------|---------|------------|
-| `permanent` | Sink rejected the message (invalid schema, auth, etc.) | Fix the root cause before requeuing |
-| `transient` | Sink was unavailable; max retries exhausted | Confirm sink is healthy, then requeue |
-| `dlq_write_failure` | Secondary DLQ write failure | Indicates DLQ table is misconfigured; check `tide.relay_dlq` permissions |
-
----
-
-## Step 2 — Fix the Underlying Problem
-
-Requeuing DLQ entries while the root cause is still present will return them
-to the DLQ immediately.  Fix the sink, schema, or configuration first:
 
 ```bash
-# Validate pipeline config against the live catalog and sink:
-pg-tide config validate --pipeline my-pipeline --postgres-url "$PG_TIDE_POSTGRES_URL"
-
-# Check that the relay can connect to all required services:
-pg-tide doctor --postgres-url "$PG_TIDE_POSTGRES_URL"
+pg-tide replay dlq-requeue --pipeline my-pipeline --dedup-key 'outbox_orders:42:0' --postgres-url "$PG_TIDE_POSTGRES_URL"
 ```
 
----
+Repeat the inspection query. A request timestamp means pending. The active
+pipeline owner attempts one queued entry per scan for the matching sink.
+Disabled pipelines, dry runs and bounded replays do not drain the queue.
+Redelivery leaves the live checkpoint unchanged. After a failed attempt the
+entry stays unresolved with a new attempt count and failure timestamp.
+Correct the cause before requesting another attempt.
 
-## Step 3 — Requeue Messages for Retry
+## Verify and clean up
 
-Requeue is an explicit operator action. It does not implicitly rewind a live
-relay offset. For a bounded replay, use the one-shot replay command with an
-explicit range and monitor its completion.
-
-### Via SQL
+Confirm the event identity at the destination and check for
+`resolved_by = 'relay-redelivery'`. A manual resolution records the operator
+instead and sends nothing. Use it only after independently reconciling the event.
 
 ```sql
--- Requeue all DLQ entries for a pipeline (marks them as pending retry):
-SELECT tide.dlq_requeue('my-pipeline');
-
--- Requeue a single entry by ID:
-SELECT tide.dlq_requeue_entry(42);
+SELECT tide.dlq_resolve('my-pipeline', 'outbox_orders:42:0');
 ```
 
-### Via CLI
-
-```bash
-# Requeue all DLQ entries for a pipeline:
-pg-tide replay dlq-requeue --pipeline my-pipeline --postgres-url "$PG_TIDE_POSTGRES_URL"
-
-# Preview without actually requeuing (dry run):
-pg-tide replay dlq-requeue --pipeline my-pipeline --dry-run --postgres-url "$PG_TIDE_POSTGRES_URL"
-```
-
----
-
-## Step 4 — Monitor Progress
-
-Watch the DLQ depth decrease and message throughput increase:
-
-```bash
-# Tail the relay logs:
-docker logs -f pg-tide 2>&1 | grep -E "(dlq|pipeline=my-pipeline)"
-
-# Or watch Prometheus metrics:
-curl -s http://localhost:9090/metrics | grep pg_tide_relay_dlq
-```
-
-Key metrics:
-
-| Metric | Description |
-|--------|-------------|
-| `pg_tide_relay_dlq_entries_written_total` | Cumulative DLQ writes — should stop growing after root cause is fixed |
-| `pg_tide_relay_messages_published_total` | Should increase as requeued messages are delivered |
-| `pg_tide_relay_consumer_lag` | Should decrease as the pipeline catches up |
-| `pg_tide_relay_delivery_stage_total{stage="dlq_persisted"}` | Confirms durable DLQ terminal dispositions |
-| `pg_tide_relay_delivery_stage_total{stage="dlq_failed"}` | Alerts on retained source checkpoints |
-
-If DLQ persistence succeeds but source checkpointing fails, leave the DLQ rows
-in place and allow the relay to retry. The idempotency key makes the retry
-safe; do not manually advance the offset.
-
----
-
-## Step 5 — Purge Resolved DLQ Entries
-
-After successful redelivery, clean up resolved entries:
+Review retention requirements first. The following cleanup applies to all
+pipelines and uses time since last failure, so a newly resolved old failure
+can qualify immediately. Never purge unresolved rows.
 
 ```sql
--- Delete all successfully redelivered DLQ entries for a pipeline:
-DELETE FROM tide.relay_dlq
-WHERE  pipeline_name = 'my-pipeline'
-  AND  requeued_at IS NOT NULL;
-
--- Or delete all entries older than 30 days:
-DELETE FROM tide.relay_dlq
-WHERE  failed_at < NOW() - INTERVAL '30 days';
+SELECT tide.relay_dlq_purge(30);
 ```
-
----
-
-## Flood Control
-
-If the DLQ is growing very fast (more than ~100 entries/min):
-
-1. **Disable the pipeline** to stop new DLQ writes:
-   ```sql
-   SELECT tide.relay_disable('my-pipeline');
-   ```
-2. Fix the root cause.
-3. Clear the DLQ entries that will never be retryable.
-4. Re-enable the pipeline and requeue surviving entries:
-   ```sql
-   SELECT tide.relay_enable('my-pipeline');
-   SELECT tide.dlq_requeue('my-pipeline');
-   ```
-
----
-
-## See Also
-
-- [Crash Recovery runbook](runbook-crash-recovery.md)
-- [Schema Migration runbook](runbook-schema-migration.md)
-- [`pg-tide replay` CLI reference](../relay-guide/cli-reference.md)

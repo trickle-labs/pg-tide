@@ -275,6 +275,16 @@ mod tests {
 
     proptest! {
         #[test]
+        fn reject_inconsistent_acknowledgement(checkpoint in any::<u64>(), frontier in any::<u64>()) {
+            let pending = apply(
+                DeliveryFacts::polled(checkpoint),
+                &[DeliveryEvent::Encoded, DeliveryEvent::PublishStarted],
+            );
+            let ack = transition(pending, DeliveryEvent::SinkAcknowledged { frontier });
+            prop_assert_eq!(ack.is_ok(), checkpoint == frontier);
+        }
+
+        #[test]
         fn checkpoint_never_exceeds_acknowledged_frontier(checkpoint in 0_u64..u64::MAX) {
             let facts = apply(
                 DeliveryFacts::polled(checkpoint),
