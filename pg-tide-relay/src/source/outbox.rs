@@ -223,6 +223,47 @@ impl super::Source for OutboxPollerSource {
     }
 }
 
+// Keep the relation's AccessShare lock (and the per-outbox publication fence)
+// until every claim-check byte has been copied into relay-owned memory. The
+// maintenance function takes AccessExclusive NOWAIT on the same relation.
+// Never hold this transaction across sink delivery or checkpoint advancement.
+async fn begin_outbox_read(db: &Client, outbox_name: &str) -> Result<(), RelayError> {
+    db.batch_execute("BEGIN").await?;
+    let key = outbox_fence_lock_key(outbox_name);
+    if let Err(error) = db
+        .query_one(
+            "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
+            &[&key],
+        )
+        .await
+    {
+        let _ = db.batch_execute("ROLLBACK").await;
+        return Err(RelayError::other(format!(
+            "acquire outbox fence failed: {error}"
+        )));
+    }
+    Ok(())
+}
+
+async fn finish_outbox_read<T>(
+    db: &Client,
+    result: Result<T, RelayError>,
+) -> Result<T, RelayError> {
+    match result {
+        Ok(value) => {
+            if let Err(error) = db.batch_execute("COMMIT").await {
+                let _ = db.batch_execute("ROLLBACK").await;
+                return Err(error.into());
+            }
+            Ok(value)
+        }
+        Err(error) => {
+            db.batch_execute("ROLLBACK").await?;
+            Err(error)
+        }
+    }
+}
+
 async fn poll_simple_native(
     db: &Client,
     outbox_name: &str,
@@ -230,14 +271,99 @@ async fn poll_simple_native(
     last_offset: i64,
     batch_size: i64,
 ) -> Result<Vec<RelayMessage>, RelayError> {
-    let rows = fenced_native_rows(db, outbox_name, last_offset, batch_size).await?;
+    begin_outbox_read(db, outbox_name).await?;
+    let result = async {
+        let rows = db
+            .query(
+                "SELECT id, payload, headers, created_at \
+                 FROM tide.tide_outbox_messages \
+                 WHERE outbox_name = $1 AND id > $2 \
+                 ORDER BY id LIMIT $3",
+                &[&outbox_name, &last_offset, &batch_size],
+            )
+            .await?;
+        decode_rows(db, outbox_name, subject_template, &rows, "id").await
+    }
+    .await;
+    finish_outbox_read(db, result).await
+}
+
+async fn poll_consumer_group(
+    db: &Client,
+    group: &ConsumerGroupConfig,
+    outbox_name: &str,
+    subject_template: &str,
+    batch_size: i32,
+) -> Result<Vec<RelayMessage>, RelayError> {
+    begin_outbox_read(db, outbox_name).await?;
+    let result = async {
+        let group_matches = db
+            .query_opt(
+                "SELECT 1 FROM tide.tide_consumer_groups
+                 WHERE group_name = $1 AND outbox_name = $2",
+                &[&group.group_name, &outbox_name],
+            )
+            .await?;
+        if group_matches.is_none() {
+            return Err(RelayError::other("consumer group does not match outbox"));
+        }
+        let rows = db
+            .query(
+                "SELECT * FROM tide.poll_outbox($1, $2, $3, $4)",
+                &[
+                    &group.group_name,
+                    &group.consumer_id,
+                    &batch_size,
+                    &group.visibility_seconds,
+                ],
+            )
+            .await?;
+        let messages = decode_rows(db, outbox_name, subject_template, &rows, "outbox_id").await?;
+        if !rows.is_empty() {
+            let lease_valid: bool = db
+                .query_one(
+                    "SELECT EXISTS (SELECT 1 FROM tide.tide_consumer_leases
+                     WHERE group_name = $1 AND consumer_id = $2
+                       AND expires_at > clock_timestamp())",
+                    &[&group.group_name, &group.consumer_id],
+                )
+                .await?
+                .get(0);
+            if !lease_valid {
+                return Err(RelayError::other(
+                    "consumer lease expired during claim-check read",
+                ));
+            }
+        }
+        Ok(messages)
+    }
+    .await;
+    let messages = finish_outbox_read(db, result).await?;
+    if messages.is_empty() {
+        let _ = db
+            .execute(
+                "SELECT tide.consumer_heartbeat($1, $2)",
+                &[&group.group_name, &group.consumer_id],
+            )
+            .await;
+    }
+    Ok(messages)
+}
+
+async fn decode_rows(
+    db: &Client,
+    outbox_name: &str,
+    subject_template: &str,
+    rows: &[tokio_postgres::Row],
+    id_column: &str,
+) -> Result<Vec<RelayMessage>, RelayError> {
     let logical_name = format!("outbox_{outbox_name}");
     let mut messages = Vec::new();
-    for row in &rows {
-        let id: i64 = row.get("id");
-        let payload: serde_json::Value = row.get("payload");
-        let headers: Option<serde_json::Value> = row.try_get("headers").ok();
-        let created_at: Option<chrono::DateTime<chrono::Utc>> = row.try_get("created_at").ok();
+    for row in rows {
+        let id: i64 = row.try_get(id_column)?;
+        let payload: serde_json::Value = row.try_get("payload")?;
+        let headers: Option<serde_json::Value> = row.try_get("headers")?;
+        let created_at: Option<chrono::DateTime<chrono::Utc>> = row.try_get("created_at")?;
         let batch = decode_payload(&payload, db, outbox_name, id, true).await?;
         let mut batch_messages = batch.into_messages(&logical_name, subject_template);
         for message in &mut batch_messages {
@@ -251,128 +377,6 @@ async fn poll_simple_native(
         messages.extend(batch_messages);
     }
     Ok(messages)
-}
-
-async fn poll_consumer_group(
-    db: &Client,
-    group: &ConsumerGroupConfig,
-    outbox_name: &str,
-    subject_template: &str,
-    batch_size: i32,
-) -> Result<Vec<RelayMessage>, RelayError> {
-    let key = outbox_fence_lock_key(outbox_name);
-    db.batch_execute("BEGIN").await?;
-    if let Err(error) = db
-        .query_one(
-            "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
-            &[&key],
-        )
-        .await
-    {
-        let _ = db.batch_execute("ROLLBACK").await;
-        return Err(RelayError::other(format!(
-            "acquire outbox fence failed: {error}"
-        )));
-    }
-    let group_matches = db
-        .query_opt(
-            "SELECT 1 FROM tide.tide_consumer_groups
-             WHERE group_name = $1 AND outbox_name = $2",
-            &[&group.group_name, &outbox_name],
-        )
-        .await;
-    if !matches!(group_matches, Ok(Some(_))) {
-        let _ = db.batch_execute("ROLLBACK").await;
-        let _ = group_matches?;
-        return Err(RelayError::other("consumer group does not match outbox"));
-    }
-    let rows = match db
-        .query(
-            "SELECT * FROM tide.poll_outbox($1, $2, $3, $4)",
-            &[
-                &group.group_name,
-                &group.consumer_id,
-                &batch_size,
-                &group.visibility_seconds,
-            ],
-        )
-        .await
-    {
-        Ok(rows) => rows,
-        Err(error) => {
-            let _ = db.batch_execute("ROLLBACK").await;
-            return Err(error.into());
-        }
-    };
-    db.batch_execute("COMMIT").await?;
-    if rows.is_empty() {
-        let _ = db
-            .execute(
-                "SELECT tide.consumer_heartbeat($1, $2)",
-                &[&group.group_name, &group.consumer_id],
-            )
-            .await;
-        return Ok(vec![]);
-    }
-
-    let logical_name = format!("outbox_{outbox_name}");
-    let mut messages = Vec::new();
-    for row in &rows {
-        let id: i64 = row.get("outbox_id");
-        let payload: serde_json::Value = row.get("payload");
-        let batch = decode_payload(&payload, db, outbox_name, id, true).await?;
-        let mut batch_messages = batch.into_messages(&logical_name, subject_template);
-        for message in &mut batch_messages {
-            message.outbox_name = Some(outbox_name.to_string());
-            message.headers = row.get("headers");
-            message.created_at = row.get("created_at");
-        }
-        if let Some(last) = batch_messages.last_mut() {
-            last.ack_token = AckToken::OutboxOffset(id);
-        }
-        messages.extend(batch_messages);
-    }
-    Ok(messages)
-}
-
-async fn fenced_native_rows(
-    db: &Client,
-    outbox_name: &str,
-    last_offset: i64,
-    batch_size: i64,
-) -> Result<Vec<tokio_postgres::Row>, RelayError> {
-    db.batch_execute("BEGIN").await?;
-    let key = outbox_fence_lock_key(outbox_name);
-    if let Err(error) = db
-        .query_one(
-            "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
-            &[&key],
-        )
-        .await
-    {
-        let _ = db.batch_execute("ROLLBACK").await;
-        return Err(RelayError::other(format!(
-            "acquire outbox fence failed: {error}"
-        )));
-    }
-    let rows = match db
-        .query(
-            "SELECT id, payload, headers, created_at \
-             FROM tide.tide_outbox_messages \
-             WHERE outbox_name = $1 AND id > $2 \
-             ORDER BY id LIMIT $3",
-            &[&outbox_name, &last_offset, &batch_size],
-        )
-        .await
-    {
-        Ok(rows) => rows,
-        Err(error) => {
-            let _ = db.batch_execute("ROLLBACK").await;
-            return Err(error.into());
-        }
-    };
-    db.batch_execute("COMMIT").await?;
-    Ok(rows)
 }
 
 async fn load_offset(

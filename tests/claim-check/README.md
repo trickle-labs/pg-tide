@@ -37,10 +37,21 @@ The candidate requires **complete quiescence** of publishers, relays, replay
 and any independent large-object access for destructive execution; the
 explicit confirmation is not an automatic detector. Use a fresh read
 committed transaction, one bounded batch per commit, and a statement timeout.
-The nonblocking relation locks prevent competing table changes, but cannot
-prove that an already-selected relay batch has finished decoding. Until a
-versioned cross-client fence or equivalent invariant is verified, this is
-not suitable for online reclamation. Never incorporate it into periodic
+The nonblocking relation locks prevent competing table changes. The proposed
+relay reader synchronization retains the canonical relation's AccessShare lock
+and per-outbox transaction fence from selection through claim-check decoding
+for live polling, bounded replay and consumer-group polling. It commits
+before sink delivery, rolls back on decode failure, and rejects a consumer
+lease that has expired during decoding. An installed-extension regression
+pauses the actual large-object read and checks maintenance contention,
+successful decoding, lease expiration rollback and retry.
+
+This is a verification candidate, not approval for online reclamation.
+Already-running and mixed-version relay binaries that select and decode in
+separate transactions do not participate in the new fence; independently
+implemented readers may also bypass it. Complete quiescence remains required
+until independent verification and a versioned deployment compatibility gate
+are complete. The maintenance function and its defaults are unchanged. Never incorporate it into periodic
 retention or acknowledge paths. Independent privileged mutation of object
 ownership or metadata is outside the supported maintenance contract.
 
