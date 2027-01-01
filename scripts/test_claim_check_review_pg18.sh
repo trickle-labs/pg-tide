@@ -17,6 +17,9 @@ trap cleanup EXIT
 initdb -D "$work/data" -U postgres --no-locale -E UTF8 -A trust >/dev/null
 pg_ctl -D "$work/data" -l "$work/server.log" -o "-c listen_addresses='' -k $work -p $PGPORT" -w start
 sql() { psql -XAtq -v ON_ERROR_STOP=1 -d "$@"; }
+# Roles are cluster-level operator prerequisites, not extension-created objects.
+# Provision them before both installs so the normal migration grants are exercised.
+sql postgres -c "CREATE ROLE tide_publisher NOLOGIN; CREATE ROLE tide_relay NOLOGIN;"
 createdb source_db
 sql source_db -c "CREATE EXTENSION pg_tide VERSION '0.54.1'"
 # Legacy object created before upgrade must never be adopted.
@@ -28,6 +31,8 @@ for db in source_db fresh_db; do
     [[ $(sql "$db" -c "SELECT extversion FROM pg_extension WHERE extname='pg_tide'") == 0.54.2 ]]
     [[ $(sql "$db" -c "SELECT 'tide.claim_check_owned_objects'::regclass::oid = ANY(extconfig) FROM pg_extension WHERE extname='pg_tide'") == t ]]
     [[ $(sql "$db" -c "SELECT count(*) FROM tide.claim_check_owned_objects") == 0 ]]
+    # Positive controls ensure these are the actual application roles, not empty placeholders.
+    [[ $(sql "$db" -c "SELECT has_schema_privilege('tide_publisher','tide','USAGE') AND has_schema_privilege('tide_relay','tide','USAGE') AND has_function_privilege('tide_publisher','tide.outbox_publish_large(text,jsonb,text,integer)','EXECUTE')") == t ]]
     [[ $(sql "$db" -c "SELECT NOT has_table_privilege('tide_publisher','tide.claim_check_owned_objects','INSERT') AND NOT has_function_privilege('tide_publisher','tide.claim_check_reclaim(oid,integer,boolean,boolean)','EXECUTE') AND NOT has_function_privilege('tide_relay','tide.claim_check_reclaim(oid,integer,boolean,boolean)','EXECUTE')") == t ]]
 done
 # Compare normalized installed catalog definitions before adding new fixtures.
