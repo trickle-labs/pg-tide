@@ -171,8 +171,14 @@ def check_results(rows: list[dict[str, Any]], result_dir: Path, ids: list[str] |
             raise InventoryError(f"{test_id}: result command does not match manifest")
         if result.get("status") != "passed":
             raise InventoryError(f"{test_id}: required result status is {result.get('status')!r}")
+        if type(result.get("exit_status")) is not int or result["exit_status"] != 0:
+            raise InventoryError(f"{test_id}: a passing result requires exit_status 0")
+        if test_id in {"support-bundle-pr", "delivery-model-pr", "extension-cleanroom"}:
+            count = result.get("executed_tests")
+            if type(count) is not int or count < 1:
+                raise InventoryError(f"{test_id}: no executed tests")
         skipped = result.get("skipped_tests")
-        if not isinstance(skipped, int) or skipped < 0:
+        if type(skipped) is not int or skipped < 0:
             raise InventoryError(f"{test_id}: skipped_tests must be a non-negative integer")
         if row["blocking"] and skipped:
             raise InventoryError(f"{test_id}: blocking test reports skipped tests")

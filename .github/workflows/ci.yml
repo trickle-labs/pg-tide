@@ -55,7 +55,10 @@ jobs:
         with:
           toolchain: 1.97.1
       - name: Test bounded support bundle
-        run: cargo test --package pg-tide-relay --lib --no-default-features --features core support_bundle_tests
+        run: |
+          python3 scripts/test_required_evidence.py
+          python3 scripts/run_required_test.py support-bundle-pr
+          python3 scripts/check_required_tests.py --check-results target/required-tests --ids support-bundle-pr
 
   v1-surface:
     name: v1 surface boundary
@@ -248,6 +251,10 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             libclang-dev clang llvm-dev pkg-config
 
+      - name: Run the delivery model in the library target
+        run: |
+          python3 scripts/run_required_test.py delivery-model-pr
+          python3 scripts/check_required_tests.py --check-results target/required-tests --ids delivery-model-pr
       - name: Run relay unit tests
         run: cargo test --package pg-tide-relay --bins -- --test-threads=4
 

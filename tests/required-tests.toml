@@ -207,7 +207,7 @@ blocking = true
 max_retries = 0
 allow_local_skip = false
 flake_policy = "never-quarantine"
-evidence = ["target/extension-cleanroom/result.json", "target/required-tests/{id}.json"]
+evidence = ["target/extension-cleanroom/*/result.json", "target/required-tests/{id}.json"]
 
 [[test]]
 id = "public-api-nats-pr"
@@ -359,7 +359,7 @@ level = "pr"
 triggers = ["pull_request", "push"]
 workflow = ".github/workflows/ci.yml"
 ci_job = "support-bundle"
-command = "cargo test --package pg-tide-relay --lib --no-default-features --features core support_bundle_tests"
+command = "cargo test --package pg-tide-relay --bin pg-tide --no-default-features --features core support_bundle_tests"
 targets = ["pg-tide-relay/src/cmd/doctor.rs", "pg-tide-relay/src/cmd/status.rs", "schemas/support-bundle-v1.schema.json"]
 dependencies = ["rust-1.97.1"]
 owner = "@grove"

@@ -10,6 +10,7 @@ import re
 import subprocess
 import sys
 import tomllib
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -77,10 +78,16 @@ def main() -> int:
     log_path = output_dir / f"{test_id}.log"
     started = datetime.now(timezone.utc)
     command = row["command"]
+    env = os.environ.copy()
+    nested_result = None
+    if test_id == "extension-cleanroom":
+        folder = ROOT / "target/extension-cleanroom" / uuid.uuid4().hex
+        env["PG_TIDE_CLEANROOM_OUTPUT"] = str(folder)
+        nested_result = folder / "result.json"
     process = subprocess.Popen(
         ["bash", "-euo", "pipefail", "-c", command],
         cwd=ROOT,
-        env=os.environ.copy(),
+        env=env,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
@@ -91,18 +98,35 @@ def main() -> int:
         for line in process.stdout:
             print(line, end="")
             log_file.write(line)
+    process.stdout.close()
     return_code = process.wait()
-    nested_result = ROOT / "target/extension-cleanroom/result.json"
-    nested: dict[str, object] = {}
-    if nested_result.is_file():
+    log = log_path.read_text(encoding="utf-8", errors="replace")
+    nested = {}
+    skipped = 0
+    executed = None
+    if nested_result is not None:
         try:
             nested = json.loads(nested_result.read_text())
-        except json.JSONDecodeError:
-            nested = {}
-    log = log_path.read_text(encoding="utf-8", errors="replace")
-    skipped = nested.get("skipped_tests", 0)
-    if not isinstance(skipped, int):
-        skipped = 0
+            if not isinstance(nested, dict):
+                raise ValueError("expected an object")
+            skipped = nested.get("skipped_tests")
+            executed = nested.get("passed_tests")
+            if (nested.get("status") != "passed" or type(nested.get("exit_status")) is not int
+                    or nested["exit_status"] != 0 or type(skipped) is not int or skipped < 0
+                    or type(executed) is not int or executed < 1):
+                raise ValueError("invalid or unsuccessful cleanroom result")
+        except (OSError, ValueError) as error:
+            nested = {"first_failure": str(error)}
+            return_code = return_code or 1
+    elif test_id in {"support-bundle-pr", "delivery-model-pr"}:
+        counts = re.findall(r"test result: ok\. (\d+) passed; \d+ failed; (\d+) ignored", log)
+        executed = sum(int(n) for n, _ in counts)
+        skipped = sum(int(n) for _, n in counts)
+        if not executed:
+            nested["first_failure"] = "No matching Rust tests passed"
+            return_code = return_code or 1
+    if row["blocking"] and skipped:
+        return_code = return_code or 1
     first_failure = nested.get("first_failure")
     if not isinstance(first_failure, str) or not first_failure:
         first_failure = next(
@@ -113,7 +137,7 @@ def main() -> int:
         "schema_version": 1,
         "id": test_id,
         "manifest_version": document["inventory_version"],
-        "status": "passed" if return_code == 0 else nested.get("status", "failed"),
+        "status": "passed" if return_code == 0 else "failed",
         "exit_status": return_code,
         "commit": git_value("rev-parse", "HEAD"),
         "command": command,
@@ -122,6 +146,7 @@ def main() -> int:
         "started_at": started.isoformat(),
         "completed_at": datetime.now(timezone.utc).isoformat(),
         "skipped_tests": skipped,
+        "executed_tests": executed,
         "first_failure": first_failure,
         "retry_count": 0,
         "flake_disposition": active_flake(test_id),
@@ -132,7 +157,7 @@ def main() -> int:
         },
         "artifacts": [str(log_path.relative_to(ROOT))],
     }
-    if nested_result.is_file():
+    if nested_result is not None and nested_result.is_file():
         result["artifacts"].append(str(nested_result.relative_to(ROOT)))
     (output_dir / f"{test_id}.json").write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
     return return_code
