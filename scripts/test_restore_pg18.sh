@@ -72,11 +72,25 @@ BEGIN
 END $$;
 SQL
 }
+script_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+# Preserve a gap above the maximum row ID, so a max(id) repair cannot pass.
+sql source_db -c "SELECT nextval(pg_get_serial_sequence('tide.tide_outbox_messages','id'))"
 snapshot source_db > "$work/expected"
+sequence_snapshot() {
+    sql "$1" <<'SQL'
+SELECT format('SELECT last_value, is_called FROM %s', 
+    pg_get_serial_sequence('tide.tide_outbox_messages','id'))
+\gexec
+SQL
+}
+sequence_snapshot source_db > "$work/sequence.expected"
 pg_basebackup -D "$work/recovered" -X stream -c fast
 pg_verifybackup "$work/recovered"
 sql source_db -c "SELECT pg_create_restore_point('before_second_ack')"
 pg_dump -Fc -f "$work/logical.dump" source_db
+# Older releases omit some owned sequence states. Capture missing values
+# while the fixture is quiescent. The 0.54.1 migration makes this file empty.
+sql source_db -f "$script_dir/dump_extension_sequences.sql" > "$work/sequences.sql"
 sql source_db -c "UPDATE tide.relay_consumer_offsets SET last_change_id=(SELECT max(id) FROM tide.tide_outbox_messages)"
 segment=$(sql source_db -c "SELECT pg_walfile_name(pg_switch_wal())")
 for i in {1..60}; do
@@ -98,7 +112,16 @@ for i in {1..60}; do
     sleep 1
 done
 [[ $(sql postgres -c 'SELECT pg_is_in_recovery()') == f ]]
+echo "Verify physical PITR restore"
 verify source_db
 createdb logical_db
 pg_restore --exit-on-error --dbname=logical_db "$work/logical.dump"
+echo "Verify logical restore"
+# Apply the legacy backup companion before enabling writers. Never infer
+# sequence values from the maximum currently retained row.
+if [[ -s "$work/sequences.sql" ]]; then
+    sql logical_db -f "$work/sequences.sql"
+fi
+sequence_snapshot logical_db > "$work/sequence.actual"
+diff -u "$work/sequence.expected" "$work/sequence.actual"
 verify logical_db

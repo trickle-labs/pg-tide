@@ -6,11 +6,18 @@ restored; an external destination is not rolled back with it.
 ## Logical backup
 
 Take globals and a complete custom-format database dump before an extension
-update:
+update. Stop the relay and quiesce all writers for the duration of the
+backup when using the legacy sequence companion. Older pg_tide versions
+can dump durable rows without their owned sequence state. From the
+candidate checkout, save the missing sequence values alongside the dump
+using the following script. On installations that register every durable
+owned sequence for logical backup, the companion is empty.
 
 ```bash
 pg_dumpall --globals-only --no-role-passwords > globals.sql
 pg_dump --format=custom --file=pg-tide.dump "$PG_TIDE_POSTGRES_URL"
+psql -XAtq -v ON_ERROR_STOP=1 "$PG_TIDE_POSTGRES_URL" \
+  -f scripts/dump_extension_sequences.sql > pg-tide-sequences.sql
 ```
 
 Restore roles first, then restore the database into a clean PostgreSQL 18
@@ -22,7 +29,13 @@ DLQ rows before starting the relay.
 psql --file=globals.sql postgres
 createdb restored
 pg_restore --exit-on-error --dbname=restored pg-tide.dump
+psql -X -v ON_ERROR_STOP=1 -d restored -f pg-tide-sequences.sql
 ```
+
+Keep the companion with its matching dump and apply it only to that
+restored database before any writes. Verify the saved sequence states.
+Do not derive a sequence value from the highest retained row because
+retention and rolled-back transactions can leave gaps.
 
 Start the relay only after `pg-tide doctor` reports a compatible extension. New
 events must continue from the restored source frontier; a checkpoint committed
