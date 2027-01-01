@@ -87,6 +87,14 @@ validation, marker mismatch, rollback, crash before and after commit, logical
 restore, exact surviving objects and logical storage delta. The #93 public
 API E2E separately verifies real relay/replay behavior.
 
+The mixed-version candidate adds a separate build-level reader protocol and
+an offline artifact inventory preflight (see the version compatibility
+reference). It rejects unreviewed, legacy and unknown reader paths but never
+authorizes online or automatic reclamation, even for a passing inventory.
+It does not discover unknown sessions or prevent older binaries from joining;
+database-enforced admission and an actual mixed-binary deployment regression
+remain required.
+
 Remaining gates before production integration:
 - Hosted test results, including #93 real sink crash/replay evidence.
 - An independently reviewed cross-reader synchronization design, including

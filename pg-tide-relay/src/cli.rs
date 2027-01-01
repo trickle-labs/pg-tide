@@ -60,6 +60,11 @@ fn validate_tenant_id_str(value: &str) -> Result<String, String> {
     long_about = "pg-tide polls pg_tide outboxes and publishes to PostgreSQL inbox, NATS JetStream, Apache Kafka, or HTTPS webhooks. Diagnostic stdout/file sinks are also available. Pipeline configuration lives in PostgreSQL."
 )]
 pub struct Cli {
+    /// Print the claim-check reader protocol number and exit, without connecting.
+    /// This is build capability evidence, not authorization for online reclamation.
+    #[arg(long)]
+    pub claim_check_reader_protocol: bool,
+
     /// Operator output format.
     #[arg(long = "output", global = true, value_enum, default_value_t = OutputFormat::Text)]
     pub output_format: OutputFormat,
