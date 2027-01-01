@@ -991,38 +991,42 @@ async fn run_pipeline_worker(
     }
     refresh_depths(&db, &relay_group_id, &pipeline, &metrics).await;
 
-    let worker = worker_inner(
-        pipeline,
-        db.clone(),
-        WorkerRuntime {
-            relay_group_id: relay_group_id.clone(),
-            status_enabled,
-            owner_token: owner_token.clone(),
-            replay: None,
-        },
-        metrics.clone(),
-        health.clone(),
-        batch_size,
-        &mut stop_rx,
-    );
-    tokio::pin!(worker);
+    // Drop the worker future (and any in-progress read transaction) before
+    // issuing subsequent status queries on the shared ownership session.
+    let (outcome, session_lost) = {
+        let worker = worker_inner(
+            pipeline,
+            db.clone(),
+            WorkerRuntime {
+                relay_group_id: relay_group_id.clone(),
+                status_enabled,
+                owner_token: owner_token.clone(),
+                replay: None,
+            },
+            metrics.clone(),
+            health.clone(),
+            batch_size,
+            &mut stop_rx,
+        );
+        tokio::pin!(worker);
 
-    let outcome = tokio::select! {
-        result = &mut worker => result,
-        changed = ownership_lost_rx.changed() => {
-            if changed.is_ok() && *ownership_lost_rx.borrow() {
-                metrics
-                    .ownership_events
-                    .with_label_values(&[relay_group_id.as_str(), "lost"])
-                    .inc();
-                mark_pipeline_health(&health, &name, &tenant_label, false).await;
-                tracing::error!(
-                    pipeline = %name,
-                    "ownership session lost — cancelling worker"
-                );
-                Err(RelayError::other("ownership session lost"))
-            } else {
-                Err(RelayError::other("ownership session monitor stopped"))
+        tokio::select! {
+            result = &mut worker => (result, false),
+            changed = ownership_lost_rx.changed() => {
+                let error = if changed.is_ok() && *ownership_lost_rx.borrow() {
+                    metrics
+                        .ownership_events
+                        .with_label_values(&[relay_group_id.as_str(), "lost"])
+                        .inc();
+                    tracing::error!(
+                        pipeline = %name,
+                        "ownership session lost — cancelling worker"
+                    );
+                    RelayError::other("ownership session lost")
+                } else {
+                    RelayError::other("ownership session monitor stopped")
+                };
+                (Err(error), true)
             }
         }
     };
@@ -1036,7 +1040,7 @@ async fn run_pipeline_worker(
                 .with_label_values(&[&name, &tenant_label])
                 .set(0);
             mark_pipeline_health(&health, &name, &tenant_label, false).await;
-            if status_enabled {
+            if status_enabled && !session_lost {
                 upsert_runtime_status(&db, &relay_group_id, &status_pipeline, None).await;
             }
         }
@@ -1048,7 +1052,7 @@ async fn run_pipeline_worker(
                 .with_label_values(&[&name, &tenant_label])
                 .set(0);
             mark_pipeline_health(&health, &name, &tenant_label, false).await;
-            if status_enabled {
+            if status_enabled && !session_lost {
                 upsert_runtime_status(&db, &relay_group_id, &status_pipeline, None).await;
             }
             // v0.16.0: Record pipeline error by class.
@@ -1057,7 +1061,7 @@ async fn run_pipeline_worker(
             } else {
                 "permanent"
             };
-            if status_enabled {
+            if status_enabled && !session_lost {
                 record_runtime_error(&db, &relay_group_id, &status_pipeline, &e).await;
             }
             metrics
