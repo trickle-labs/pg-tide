@@ -548,7 +548,10 @@ jobs:
           sudo chown -R "$(id -u):$(id -g)" \
             /usr/share/postgresql/18/extension \
             /usr/lib/postgresql/18/lib
-          cargo pgrx test pg18 --package pg-tide-ext
+          # Partition-DDL tests share the installed test database. Use the
+          # same serial harness as the justfile so test transactions cannot
+          # deadlock each other while changing catalog relations.
+          RUST_TEST_THREADS=1 cargo pgrx test pg18 --package pg-tide-ext
 
   # v0.40.0 (Workstream G): Authoritative public-API outbox → NATS JetStream E2E.
   # Installs the packaged extension into a real PostgreSQL 18, then runs the

@@ -348,7 +348,7 @@ pub mod pg_test {
 
 #[cfg(any(test, feature = "pg_test"))]
 #[pgrx::pg_schema]
-mod patch_tests {
+mod tests {
     use pgrx::prelude::*;
 
     #[pg_test]
