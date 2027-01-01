@@ -73,10 +73,10 @@ jobs:
         run: |
           git fetch --force --tags origin
           test "$(git rev-parse --verify "refs/tags/$GITHUB_REF_NAME^{commit}")" = "$TAG_SHA"
+          python3 scripts/check_release_blockers.py
           python3 - <<'PY'
           import json
           import os
-          import subprocess
           from pathlib import Path
 
           root = Path("release-evidence")
@@ -92,8 +92,19 @@ jobs:
               return value
 
           release = load(release_name)
+          if tag == "v0.56.0":
+              perf = json.loads((root / "v0.53.0-performance.json").read_text())
+              q = perf["qualification"]
+              if not (perf["status"] == "ready" and q["duration_hours"] >= 8
+                      and q["retries"] == 0 and q["raw_bundle"] and q["comparison_report"]
+                      and q.get("candidate_commit") == os.environ["TAG_SHA"]
+                      and perf["approvals"]["performance_reviewer"]
+                      and perf["approvals"]["release_manager"]):
+                  raise SystemExit("Missing inherited performance qualification for v0.56.0")
           if release["status"] == "pending":
-              print("release evidence is pending; continuing without the readiness gate")
+              if release["candidate"].get("commit") not in (None, os.environ["TAG_SHA"]):
+                  raise SystemExit("Pending index refers to a different commit")
+              print("Interim publication only. Candidate evidence is pending and unqualified.")
               raise SystemExit(0)
           assert release["status"] == "ready", "release evidence is not ready"
           assert release["candidate"]["commit"] == os.environ["TAG_SHA"]
@@ -113,17 +124,7 @@ jobs:
               assert performance["qualification"]["raw_bundle"]
               assert performance["qualification"]["comparison_report"]
 
-          issues = json.loads(subprocess.check_output([
-              "gh", "issue", "list", "--state", "open", "--search", "is:issue",
-              "--limit", "1000", "--json", "number,labels",
-          ], text=True))
-          blockers = [
-              issue["number"] for issue in issues
-              if any(label["name"] in {"priority/P0", "priority/P1"} for label in issue["labels"])
-          ]
-          if blockers:
-              raise SystemExit(f"open P0/P1 issues: {blockers}")
-          print("release evidence ready; zero open P0/P1 issues")
+          print("release evidence ready")
           PY
 
   connector-registry:
