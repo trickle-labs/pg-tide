@@ -60,9 +60,13 @@ relay backoff protects the sink but does not reject application transactions.
 
 The reference matrix tests 1, 16, and 64 KiB JSON. Measure larger payloads
 before adopting them. Native large-object claim-check can reduce row and index
-growth for large payloads, but the large object is retained until the outbox
-row is safely cleaned; it is not an independent retention policy. Verify
-cleanup permissions and large-object storage in the same outage reservation.
+growth for large payloads. A relay acknowledgement must not unlink the
+large object while the source row is retained: another relay group or a
+bounded replay may still need it. The current row-retention sweep does not
+yet reclaim these objects automatically; account for their storage separately
+and retain them until all dependent rows and replay requirements are reconciled.
+Verify cleanup ownership and permissions before a separately reviewed
+reclamation procedure.
 
 ## PostgreSQL cost and vacuum
 

@@ -102,11 +102,15 @@ async fn public_api_outbox_to_webhook_e2e() {
 #[ignore = "requires installed extension, relay binary, and disposable PG18 database"]
 async fn public_api_outbox_to_webhook_e2e_replay() {
     use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::sync::Notify;
 
     #[derive(Clone, Default)]
     struct Recorder {
         bodies: Arc<Mutex<Vec<serde_json::Value>>>,
         reject: Arc<AtomicBool>,
+        pause_next: Arc<AtomicBool>,
+        paused: Arc<Notify>,
+        resume: Arc<Notify>,
     }
 
     let recorder = Recorder::default();
@@ -116,6 +120,10 @@ async fn public_api_outbox_to_webhook_e2e_replay() {
             post(
                 |State(recorder): State<Recorder>, Json(body): Json<serde_json::Value>| async move {
                     recorder.bodies.lock().unwrap().push(body);
+                    if recorder.pause_next.swap(false, Ordering::SeqCst) {
+                        recorder.paused.notify_one();
+                        recorder.resume.notified().await;
+                    }
                     if recorder.reject.load(Ordering::SeqCst) {
                         StatusCode::BAD_REQUEST
                     } else {
@@ -302,4 +310,58 @@ async fn public_api_outbox_to_webhook_e2e_replay() {
         .unwrap();
     assert_eq!(row.get::<_, i64>(0), 0, "replay must not write live DLQ");
     assert_eq!(row.get::<_, i64>(1), 0, "replay must not write live receipts");
+
+    // Pause the first replay HTTP request without blocking the live worker's
+    // request. B already has the maximum; A must advance while that maximum
+    // remains unchanged. Compare complete per-group records, not just MAX().
+    recorder.bodies.lock().unwrap().clear();
+    recorder.reject.store(false, Ordering::SeqCst);
+    recorder.pause_next.store(true, Ordering::SeqCst);
+    let replay_url = url.clone();
+    let (from, to) = (ids[1], ids[4]);
+    let replay_task = tokio::spawn(async move { replay(&replay_url, from, to).await });
+    tokio::time::timeout(Duration::from_secs(15), recorder.paused.notified())
+        .await
+        .expect("replay did not reach recording HTTP barrier");
+
+    let live = RelayProcess::start(&url, "live-a");
+    let target = ids[5];
+    let advanced = tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let rows = checkpoints(&client).await;
+            if rows[0].1 == target {
+                break rows;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("live worker did not advance while replay was paused");
+    assert_eq!(advanced.len(), 2);
+    assert_eq!(advanced[0].0, "live-a");
+    assert_ne!(advanced[0].2, before[0].2);
+    assert_eq!(advanced[1], before[1], "other group must not be changed");
+    assert_eq!(advanced[0].1, advanced[1].1);
+    live.stop().await;
+
+    recorder.resume.notify_one();
+    let result = replay_task.await.expect("join replay");
+    assert!(result.status.success(), "concurrent replay must complete");
+    assert_eq!(checkpoints(&client).await, advanced);
+    let bodies = std::mem::take(&mut *recorder.bodies.lock().unwrap());
+    let actual: Vec<Vec<i64>> = bodies
+        .iter()
+        .map(|body| {
+            body.as_array()
+                .unwrap()
+                .iter()
+                .map(|event| event["outbox_id"].as_i64().unwrap())
+                .collect()
+        })
+        .collect();
+    assert_eq!(
+        actual,
+        vec![ids[1..=2].to_vec(), ids[1..=5].to_vec(), ids[3..=4].to_vec()],
+        "replay and live publish batches must remain independently bounded"
+    );
 }
