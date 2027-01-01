@@ -533,9 +533,20 @@ async fn crash_windows_with_real_jetstream() {
     let bound = previous.to_string();
     let mut replay = tokio::process::Command::new(std::env::var("PG_TIDE_E2E_RELAY_BIN").unwrap())
         .args([
-            "--postgres-url", &admin_url, "--relay-group-id", "e2e-a",
-            "replay", "execute", "--pipeline", "orders-nats",
-            "--from-id", &bound, "--to-id", &bound, "--batch-size", "1",
+            "--postgres-url",
+            &admin_url,
+            "--relay-group-id",
+            "e2e-a",
+            "replay",
+            "execute",
+            "--pipeline",
+            "orders-nats",
+            "--from-id",
+            &bound,
+            "--to-id",
+            &bound,
+            "--batch-size",
+            "1",
         ])
         .env("PG_TIDE_FAILPOINT", "during_replay")
         .env("PG_TIDE_FAILPOINT_READY", &ready)
@@ -621,20 +632,26 @@ async fn crash_windows_with_real_jetstream() {
 
     for point in ["ownership_connection_lost", "during_shutdown"] {
         let marker = markers.path().join(point);
-        let tagged = format!("{admin_url}{}application_name=crash_{point}",
-            if admin_url.contains('?') { '&' } else { '?' });
+        let tagged = format!(
+            "{admin_url}{}application_name=crash_{point}",
+            if admin_url.contains('?') { '&' } else { '?' }
+        );
         publish_business_event(&admin_url, point, "order.created").await;
         let worker = RelayProcess::start_with_hook(&tagged, "e2e-a", Some((point, &marker)));
         let committed = wait_for_offset(&client, previous + 1).await;
         if point == "ownership_connection_lost" {
             // Only the disposable worker's advisory-lock session in this database.
-            let terminated: bool = client.query_one(
-                "SELECT pg_terminate_backend(pid) FROM pg_stat_activity
+            let terminated: bool = client
+                .query_one(
+                    "SELECT pg_terminate_backend(pid) FROM pg_stat_activity
                  WHERE datname=current_database() AND application_name=$1
                  AND pid IN (SELECT pid FROM pg_locks WHERE locktype='advisory'
                              AND granted AND classid=hashtext('e2e-a')::oid AND objsubid=2)",
-                &[&format!("crash_{point}")],
-            ).await.unwrap().get(0);
+                    &[&format!("crash_{point}")],
+                )
+                .await
+                .unwrap()
+                .get(0);
             assert!(terminated);
         } else {
             worker.request_shutdown();

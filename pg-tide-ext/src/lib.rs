@@ -402,17 +402,17 @@ mod patch_tests {
         let id = Spi::get_one::<i64>("SELECT outbox_id FROM tide.poll_outbox('grp','a',1,60)")
             .unwrap()
             .unwrap();
-        let other = Spi::get_one::<i64>("SELECT count(*) FROM tide.poll_outbox('grp','b',1,60)")
-            .unwrap();
+        let other =
+            Spi::get_one::<i64>("SELECT count(*) FROM tide.poll_outbox('grp','b',1,60)").unwrap();
         assert_eq!(other, Some(0));
         Spi::run("UPDATE tide.tide_consumer_leases SET expires_at = now() WHERE group_name='grp'")
             .unwrap();
-        let again = Spi::get_one::<i64>("SELECT outbox_id FROM tide.poll_outbox('grp','b',1,60)")
-            .unwrap();
+        let again =
+            Spi::get_one::<i64>("SELECT outbox_id FROM tide.poll_outbox('grp','b',1,60)").unwrap();
         assert_eq!(again, Some(id));
         Spi::run(&format!("SELECT tide.ack_outbox_lease('grp','b',{id})")).unwrap();
-        let remaining = Spi::get_one::<i64>("SELECT count(*) FROM tide.poll_outbox('grp','a',1,60)")
-            .unwrap();
+        let remaining =
+            Spi::get_one::<i64>("SELECT count(*) FROM tide.poll_outbox('grp','a',1,60)").unwrap();
         assert_eq!(remaining, Some(0));
     }
 }

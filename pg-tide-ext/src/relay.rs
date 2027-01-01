@@ -251,7 +251,9 @@ fn relay_set_outbox_v2_impl(config: pgrx::JsonB) -> Result<(), PgTideError> {
         )
         .map_err(|error| PgTideError::SpiError(error.to_string()))?;
         if exists != Some(true) {
-            return Err(PgTideError::InvalidArgument("unknown group for outbox".into()));
+            return Err(PgTideError::InvalidArgument(
+                "unknown group for outbox".into(),
+            ));
         }
         source["consumer_group"] = serde_json::json!(group);
         source["consumer_id"] = serde_json::json!(consumer);

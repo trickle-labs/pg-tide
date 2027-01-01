@@ -431,7 +431,10 @@ impl RelayMetrics {
     }
 
     pub(crate) fn heartbeat(&self, name: &str) {
-        self.heartbeats.lock().unwrap().insert(name.into(), std::time::Instant::now());
+        self.heartbeats
+            .lock()
+            .unwrap()
+            .insert(name.into(), std::time::Instant::now());
     }
 
     pub(crate) fn forget_worker(&self, name: &str, tenant: &str) {
@@ -446,7 +449,8 @@ impl RelayMetrics {
 
     pub fn render(&self) -> Result<String, prometheus::Error> {
         for (name, stamp) in self.heartbeats.lock().unwrap().iter() {
-            self.pipeline_heartbeat_age.with_label_values(&[name])
+            self.pipeline_heartbeat_age
+                .with_label_values(&[name])
                 .set(stamp.elapsed().as_secs() as i64);
         }
         let encoder = TextEncoder::new();
@@ -700,10 +704,17 @@ mod tests {
 fn heartbeat_ages_between_scrapes_and_disappears_on_release() {
     let metrics = RelayMetrics::new().unwrap();
     metrics.heartbeats.lock().unwrap().insert(
-        "fixture".into(), std::time::Instant::now() - std::time::Duration::from_secs(40),
+        "fixture".into(),
+        std::time::Instant::now() - std::time::Duration::from_secs(40),
     );
     metrics.render().unwrap();
-    assert!(metrics.pipeline_heartbeat_age.with_label_values(&["fixture"]).get() >= 40);
+    assert!(
+        metrics
+            .pipeline_heartbeat_age
+            .with_label_values(&["fixture"])
+            .get()
+            >= 40
+    );
     metrics.forget_worker("fixture", "default");
     assert!(!metrics.render().unwrap().contains("fixture"));
 }
