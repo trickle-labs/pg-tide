@@ -1,6 +1,17 @@
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
+/// Resolve the same compiled relay for daemon and one-shot E2E invocations.
+pub fn relay_binary() -> String {
+    std::env::var("PG_TIDE_E2E_RELAY_BIN")
+        .or_else(|_| std::env::var("PG_TIDE_RELAY_BIN"))
+        .unwrap_or_else(|_| {
+            option_env!("CARGO_BIN_EXE_pg-tide")
+                .unwrap_or("target/debug/pg-tide")
+                .to_string()
+        })
+}
+
 /// A real `pg-tide` child with bounded shutdown for ignored E2E tests.
 pub struct RelayProcess {
     child: Option<Child>,
@@ -30,13 +41,7 @@ impl RelayProcess {
         hook: Option<(&str, &std::path::Path)>,
         reader_admission: bool,
     ) -> Self {
-        let binary = std::env::var("PG_TIDE_E2E_RELAY_BIN")
-            .or_else(|_| std::env::var("PG_TIDE_RELAY_BIN"))
-            .unwrap_or_else(|_| {
-                option_env!("CARGO_BIN_EXE_pg-tide")
-                    .unwrap_or("target/debug/pg-tide")
-                    .to_string()
-            });
+        let binary = relay_binary();
         let metrics_addr = std::env::var("PG_TIDE_BENCH_METRICS_ADDR")
             .unwrap_or_else(|_| "127.0.0.1:19090".to_string());
         let mut command = Command::new(&binary);

@@ -31,7 +31,7 @@
 
 mod common;
 
-use common::process::RelayProcess;
+use common::process::{relay_binary, RelayProcess};
 use std::time::Duration;
 
 use futures_util::StreamExt;
@@ -585,7 +585,7 @@ async fn crash_windows_with_real_jetstream() {
     let resume = markers.path().join("resume");
     let bound = previous.to_string();
     let start_replay = || {
-        tokio::process::Command::new(std::env::var("PG_TIDE_E2E_RELAY_BIN").unwrap())
+        tokio::process::Command::new(relay_binary())
             .args([
                 "--postgres-url",
                 &admin_url,
@@ -898,7 +898,7 @@ async fn crash_windows_with_real_jetstream() {
     let bound = claim_id.to_string();
     let status = tokio::time::timeout(
         Duration::from_secs(30),
-        tokio::process::Command::new(std::env::var("PG_TIDE_E2E_RELAY_BIN").unwrap())
+        tokio::process::Command::new(relay_binary())
             .args([
                 "--postgres-url",
                 &admin_url,
@@ -1448,7 +1448,7 @@ async fn admitted_reader_live_and_bounded_replay() {
         )
         .await
         .unwrap();
-    let mut replay = tokio::process::Command::new(std::env::var("PG_TIDE_E2E_RELAY_BIN").unwrap());
+    let mut replay = tokio::process::Command::new(relay_binary());
     let bound = id.to_string();
     replay
         .args([
@@ -1473,7 +1473,9 @@ async fn admitted_reader_live_and_bounded_replay() {
         .unwrap();
     assert!(
         result.status.success(),
-        "replay failed: {}",
+        "replay failed ({}): stdout: {}; stderr: {}",
+        result.status,
+        String::from_utf8_lossy(&result.stdout),
         String::from_utf8_lossy(&result.stderr)
     );
     assert_eq!(wait_for_offset(&admin, id).await, id);
