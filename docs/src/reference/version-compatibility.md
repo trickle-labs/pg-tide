@@ -176,6 +176,28 @@ limit, and group IDs must match the configured outbox. Admitted replay
 materializes only rows within the requested range and does not update the
 live checkpoint. Raw-table lag sampling is omitted in this mode.
 
+For a disposable admitted relay, the following metadata ACLs are sufficient
+for status updates and receipts without granting full status or receipt reads.
+Provision the role membership, API execution, catalog visibility and offset
+access separately for the deployment's authorized tenant. Admitted mode does
+not run automatic pipeline resume; re-enable paused pipelines through the
+administrative SQL API.
+
+```sql
+GRANT SELECT (relay_group_id, pipeline_id, direction, tenant_name, owner_acquired_at),
+      INSERT (relay_group_id, pipeline_id, direction, tenant_name, owner_token,
+              owner_acquired_at, last_owner_heartbeat, last_state_update_at),
+      UPDATE (owner_token, owner_acquired_at, last_owner_heartbeat,
+              last_checkpoint_success_at, last_state_update_at, last_error_code,
+              last_error_component, last_error_class, last_error_at, retry_state)
+ON tide.relay_runtime_status TO tide_claim_check_reader_v2;
+
+GRANT INSERT (pipeline_name, outbox_name, message_id, dedup_key, sink_type, tenant_name)
+ON tide.relay_delivery_receipts TO tide_claim_check_reader_v2;
+GRANT USAGE ON SEQUENCE tide.relay_delivery_receipts_id_seq
+TO tide_claim_check_reader_v2;
+```
+
 The build probe still reports protocol 1 (the default legacy reader's fence
 and cancellation capability); it is not evidence that a deployment has
 selected or enforced admission. Metadata ACL review, credentials and old

@@ -1304,8 +1304,19 @@ async fn admitted_reader_live_and_bounded_replay() {
                  TO tide_claim_check_reader_v2;
              GRANT SELECT ON tide.relay_outbox_config, tide.relay_dlq,
                  tide.relay_tenant_grants TO tide_claim_check_reader_v2;
-             GRANT SELECT, INSERT, UPDATE ON tide.relay_consumer_offsets,
-                 tide.relay_runtime_status TO tide_claim_check_reader_v2;
+             GRANT SELECT, INSERT, UPDATE ON tide.relay_consumer_offsets
+                 TO tide_claim_check_reader_v2;
+             GRANT SELECT (relay_group_id, pipeline_id, direction, tenant_name, owner_acquired_at),
+                 INSERT (relay_group_id, pipeline_id, direction, tenant_name, owner_token,
+                         owner_acquired_at, last_owner_heartbeat, last_state_update_at),
+                 UPDATE (owner_token, owner_acquired_at, last_owner_heartbeat,
+                         last_checkpoint_success_at, last_state_update_at, last_error_code,
+                         last_error_component, last_error_class, last_error_at, retry_state)
+                 ON tide.relay_runtime_status TO tide_claim_check_reader_v2;
+             GRANT INSERT (pipeline_name, outbox_name, message_id, dedup_key, sink_type, tenant_name)
+                 ON tide.relay_delivery_receipts TO tide_claim_check_reader_v2;
+             GRANT USAGE ON SEQUENCE tide.relay_delivery_receipts_id_seq
+                 TO tide_claim_check_reader_v2;
              SELECT tide.outbox_create_if_not_exists('orders', 24, 10000, 'none');
              SELECT tide.create_consumer_group('admitted-group', 'orders', 'earliest', false);",
         )
@@ -1389,6 +1400,14 @@ async fn admitted_reader_live_and_bounded_replay() {
         .query("SELECT payload FROM tide.tide_outbox_messages", &[])
         .await
         .is_err());
+    assert!(reader
+        .query("SELECT * FROM tide.relay_runtime_status", &[])
+        .await
+        .is_err());
+    assert!(reader
+        .query("SELECT * FROM tide.relay_delivery_receipts", &[])
+        .await
+        .is_err());
     let mut rejected = OutboxPollerSource::new_simple_native(
         Arc::new(connect(&admin_url).await),
         "orders",
@@ -1412,6 +1431,39 @@ async fn admitted_reader_live_and_bounded_replay() {
     assert_eq!(envelope["payload"], payload);
     assert_eq!(envelope["dedup_key"], format!("outbox_orders:{id}:0"));
     assert_eq!(wait_for_offset(&admin, id).await, id);
+    let receipt_count = tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let count: i64 = admin
+                .query_one(
+                    "SELECT count(*) FROM tide.relay_delivery_receipts
+                     WHERE pipeline_name='orders-nats' AND message_id=$1",
+                    &[&id],
+                )
+                .await
+                .expect("delivery receipt query")
+                .get(0);
+            if count > 0 {
+                return count;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("restricted relay did not write a delivery receipt");
+    assert_eq!(receipt_count, 1);
+    let status = admin
+        .query_one(
+            "SELECT ownership, health, last_offset, last_checkpoint_success_at IS NOT NULL
+             FROM tide.relay_pipeline_status
+             WHERE pipeline_id='orders-nats' AND relay_group_id='e2e-a'",
+            &[],
+        )
+        .await
+        .expect("pipeline status view query");
+    assert_eq!(status.get::<_, String>(0), "owned");
+    assert_eq!(status.get::<_, String>(1), "healthy");
+    assert_eq!(status.get::<_, i64>(2), id);
+    assert!(status.get::<_, bool>(3), "checkpoint timestamp is missing");
     daemon.stop().await;
 
     let mut group = OutboxPollerSource::new_consumer_group(
