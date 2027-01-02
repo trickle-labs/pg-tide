@@ -18,6 +18,16 @@ class RequiredEvidence(unittest.TestCase):
     def test_runner_does_not_create_source_tree_bytecode(self):
         self.assertTrue(run.sys.dont_write_bytecode)
 
+    def test_cleanroom_result_replaces_container_owned_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp)
+            path = output / "result.json"
+            path.write_text('{"status":"old"}')
+            path.chmod(0o444)
+            cleanroom.write_result(output, {"status": "passed"})
+            self.assertEqual(json.loads(path.read_text()), {"status": "passed"})
+            self.assertFalse((output / "result.json.tmp").exists())
+
     def exercise(self, name, command, expected):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

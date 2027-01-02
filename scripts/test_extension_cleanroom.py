@@ -86,7 +86,10 @@ def generated_artifacts(output: Path, image_id: str | None) -> dict[str, object]
 
 
 def write_result(output: Path, result: dict[str, object]) -> None:
-    (output / "result.json").write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
+    result_path = output / "result.json"
+    temporary = output / "result.json.tmp"
+    temporary.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
+    temporary.replace(result_path)
 
 
 def write_failure(
