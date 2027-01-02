@@ -14,6 +14,9 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
+# Importing the manifest helper must not dirty the checkout before provenance capture.
+sys.dont_write_bytecode = True
+
 from check_required_tests import MANIFEST, InventoryError, check_manifest, is_cargo_suite, load_manifest
 
 

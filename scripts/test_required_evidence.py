@@ -1,10 +1,13 @@
 import json
 import os
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
+
+sys.dont_write_bytecode = True
 
 import check_required_tests as check
 import run_required_test as run
@@ -12,6 +15,9 @@ import test_extension_cleanroom as cleanroom
 
 
 class RequiredEvidence(unittest.TestCase):
+    def test_runner_does_not_create_source_tree_bytecode(self):
+        self.assertTrue(run.sys.dont_write_bytecode)
+
     def exercise(self, name, command, expected):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

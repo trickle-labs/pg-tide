@@ -20,6 +20,9 @@ build and after each stage, image ID, generated output path, command, first
 failure, and skipped-test count. The required-test gate rejects unknown, dirty,
 or commit-mismatched source provenance. Ignored build output is listed as an
 artifact and does not count as a source modification. It never retries a test.
+The runner disables Python bytecode output before importing the manifest helper;
+that import had created an untracked `scripts/__pycache__/` path before the
+checkout snapshot and set `environment.dirty` to true.
 
 The Docker build context excludes Git metadata and `target/`; no sibling
 checkout or developer PostgreSQL installation is visible to the container.
