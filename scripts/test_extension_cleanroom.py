@@ -10,6 +10,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -87,9 +88,15 @@ def generated_artifacts(output: Path, image_id: str | None) -> dict[str, object]
 
 def write_result(output: Path, result: dict[str, object]) -> None:
     result_path = output / "result.json"
-    temporary = output / "result.json.tmp"
-    temporary.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
-    temporary.replace(result_path)
+    with tempfile.NamedTemporaryFile(
+        mode="w", encoding="utf-8", dir=output, prefix=".result.json.", delete=False
+    ) as temporary_file:
+        temporary_path = Path(temporary_file.name)
+        temporary_file.write(json.dumps(result, indent=2) + "\n")
+    try:
+        temporary_path.replace(result_path)
+    finally:
+        temporary_path.unlink(missing_ok=True)
 
 
 def write_failure(
