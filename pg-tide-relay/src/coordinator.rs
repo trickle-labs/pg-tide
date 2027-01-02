@@ -394,7 +394,7 @@ impl Coordinator {
         let _pipeline_name = pipeline.name.clone();
         tokio::spawn(async move {
             match connection.await {
-                Ok(()) => tracing::warn!("ownership PostgreSQL connection closed"),
+                Ok(()) => {}
                 Err(error) => tracing::error!(%error, "ownership PostgreSQL connection failed"),
             }
             if let Err(error) = crate::test_failpoint!("ownership_connection_lost", &_pipeline_name)
@@ -660,7 +660,10 @@ impl Coordinator {
         }
 
         // v0.29.0: Check for pipelines eligible for auto-resume and re-enable them.
-        self.check_auto_resume().await;
+        // Admitted logins can read and deliver only; admin APIs own resume changes.
+        if !self.reader_admission {
+            self.check_auto_resume().await;
+        }
 
         // Try to start pipelines not yet owned by this pod.
         for pipeline in pipelines {
@@ -832,7 +835,10 @@ async fn upsert_runtime_status(
     pipeline: &PipelineConfig,
     owner_token: Option<&str>,
 ) -> bool {
-    let direction = "forward";
+    let direction = match pipeline.direction {
+        PipelineDirection::Forward => "forward",
+        PipelineDirection::Reverse => "reverse",
+    };
     if let Err(error) = db
         .execute(
             "INSERT INTO tide.relay_runtime_status
@@ -840,17 +846,17 @@ async fn upsert_runtime_status(
                  owner_token, owner_acquired_at, last_owner_heartbeat,
                  last_state_update_at)
              VALUES ($1, $2, $3, $4, $5,
-                     CASE WHEN $5 IS NULL THEN NULL ELSE now() END,
-                     CASE WHEN $5 IS NULL THEN NULL ELSE now() END, now())
+                     CASE WHEN $5::text IS NULL THEN NULL ELSE now() END,
+                     CASE WHEN $5::text IS NULL THEN NULL ELSE now() END, now())
              ON CONFLICT (relay_group_id, pipeline_id, direction, tenant_name)
              DO UPDATE SET
-                 owner_token = EXCLUDED.owner_token,
+                 owner_token = $5::text,
                  owner_acquired_at = CASE
-                     WHEN EXCLUDED.owner_token IS NULL THEN NULL
+                     WHEN $5::text IS NULL THEN NULL
                      ELSE COALESCE(tide.relay_runtime_status.owner_acquired_at, now())
                  END,
                  last_owner_heartbeat = CASE
-                     WHEN EXCLUDED.owner_token IS NULL THEN NULL
+                     WHEN $5::text IS NULL THEN NULL
                      ELSE now()
                  END,
                  last_state_update_at = now()",
@@ -866,6 +872,7 @@ async fn upsert_runtime_status(
     {
         tracing::warn!(
             pipeline = %pipeline.name,
+            sqlstate = error.code().map(|code| code.code()),
             %error,
             "runtime status write failed; delivery state remains authoritative"
         );
@@ -990,6 +997,7 @@ async fn record_runtime_error(
     {
         tracing::warn!(
             pipeline = %pipeline.name,
+            sqlstate = error.code().map(|code| code.code()),
             %error,
             "runtime error status write failed"
         );
@@ -1008,6 +1016,48 @@ struct WorkerRuntime {
 struct ReplayRange {
     from_id: i64,
     to_id: i64,
+}
+
+async fn record_checkpoint_success(
+    db: &Client,
+    runtime: &WorkerRuntime,
+    pipeline: &PipelineConfig,
+    checkpoint_committed: bool,
+) {
+    if !checkpoint_committed || !runtime.status_enabled || runtime.replay.is_some() {
+        return;
+    }
+    let direction = match pipeline.direction {
+        PipelineDirection::Forward => "forward",
+        PipelineDirection::Reverse => "reverse",
+    };
+    match db
+        .execute(
+            "UPDATE tide.relay_runtime_status
+                SET last_checkpoint_success_at = now(), last_state_update_at = now()
+              WHERE relay_group_id = $1 AND pipeline_id = $2 AND direction = $3
+                AND tenant_name = $4",
+            &[
+                &runtime.relay_group_id,
+                &pipeline.name,
+                &direction,
+                &pipeline.tenant_name,
+            ],
+        )
+        .await
+    {
+        Ok(1) => {}
+        Ok(_) => tracing::warn!(
+            pipeline = %pipeline.name,
+            "runtime checkpoint status row missing for active owner"
+        ),
+        Err(error) => tracing::warn!(
+            pipeline = %pipeline.name,
+            sqlstate = error.code().map(|code| code.code()),
+            %error,
+            "runtime checkpoint status write failed"
+        ),
+    }
 }
 
 /// Top-level worker task: wraps `worker_inner` and logs the outcome.
@@ -1450,6 +1500,7 @@ async fn worker_inner(
                 "intentionally_filtered",
             )
             .await?;
+            record_checkpoint_success(&db, &runtime, &pipeline, checkpoint.is_some()).await;
             metrics
                 .retry_state
                 .with_label_values(&[pipeline.name.as_str(), "none"])
@@ -1518,6 +1569,7 @@ async fn worker_inner(
                 "dry_run_observed",
             )
             .await?;
+            record_checkpoint_success(&db, &runtime, &pipeline, checkpoint.is_some()).await;
             metrics
                 .messages_published
                 .with_label_values(&[&pipeline.name, &direction_label, &tenant_label])
@@ -1647,6 +1699,7 @@ async fn worker_inner(
                     "sink_acknowledged",
                 )
                 .await?;
+                record_checkpoint_success(&db, &runtime, &pipeline, checkpoint.is_some()).await;
 
                 metrics
                     .retry_state
@@ -1832,6 +1885,8 @@ async fn worker_inner(
                             "dlq_persisted",
                         )
                         .await?;
+                        record_checkpoint_success(&db, &runtime, &pipeline, checkpoint.is_some())
+                            .await;
                         metrics
                             .retry_state
                             .with_label_values(&[pipeline.name.as_str(), "none"])
@@ -2015,6 +2070,7 @@ async fn write_delivery_receipts(
             // — do not panic on optional audit writes).
             tracing::warn!(
                 pipeline = %pipeline_name,
+                sqlstate = e.code().map(|code| code.code()),
                 error = %e,
                 "failed to write delivery receipts (non-fatal)"
             );
