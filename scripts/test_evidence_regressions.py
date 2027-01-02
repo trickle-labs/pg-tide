@@ -17,6 +17,8 @@ import unittest
 from unittest.mock import patch, Mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.dont_write_bytecode = True
+
 import check_operational_budgets as budgets
 import check_required_tests as inventory
 import run_required_test as runner
