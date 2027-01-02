@@ -15,8 +15,11 @@ Docker is required. The command exits non-zero when Docker is unavailable,
 when the image cannot be built, or when any extension test fails. A run writes
 `target/extension-cleanroom/result.json`, the complete test log, the test
 listing, version metadata, and any PostgreSQL logs found by pgrx. The result
-records the source commit, dirty state, image ID, command, first failure, and
-skipped-test count. It never retries a test.
+records the source commit, exact changed/added/untracked paths before the image
+build and after each stage, image ID, generated output path, command, first
+failure, and skipped-test count. The required-test gate rejects unknown, dirty,
+or commit-mismatched source provenance. Ignored build output is listed as an
+artifact and does not count as a source modification. It never retries a test.
 
 The Docker build context excludes Git metadata and `target/`; no sibling
 checkout or developer PostgreSQL installation is visible to the container.

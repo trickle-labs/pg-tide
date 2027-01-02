@@ -47,6 +47,28 @@ def active_flake(test_id: str) -> dict[str, object] | None:
     return None
 
 
+def validate_cleanroom_provenance(result: dict[str, object], expected_commit: str | None) -> None:
+    environment = result.get("environment")
+    if not isinstance(environment, dict):
+        raise ValueError("clean-room environment record is missing")
+    if not expected_commit or environment.get("commit") != expected_commit:
+        raise ValueError("clean-room commit does not match the tested checkout")
+    if environment.get("dirty") is not False:
+        raise ValueError("clean-room source checkout was dirty or unknown")
+    image_id = environment.get("image_id")
+    if not isinstance(image_id, str) or not image_id.startswith("sha256:"):
+        raise ValueError("clean-room image identity is missing")
+    source_checkout = environment.get("source_checkout")
+    if not isinstance(source_checkout, dict):
+        raise ValueError("clean-room source path evidence is missing")
+    for stage in ("before_image_build", "after_image_build", "after_container"):
+        snapshot = source_checkout.get(stage)
+        if not isinstance(snapshot, dict) or snapshot.get("available") is not True or snapshot.get("dirty") is not False:
+            raise ValueError(f"clean-room source checkout was dirty or unknown at {stage}")
+        if any(snapshot.get(key) != [] for key in ("changed_paths", "added_paths", "untracked_paths")):
+            raise ValueError(f"clean-room source paths changed at {stage}")
+
+
 def main() -> int:
     if len(sys.argv) < 2:
         print("usage: run_required_test.py TEST_ID [--output-dir PATH]", file=sys.stderr)
@@ -120,6 +142,7 @@ def main() -> int:
                     or nested["exit_status"] != 0 or type(skipped) is not int or skipped < 0
                     or type(executed) is not int or executed < 1):
                 raise ValueError("invalid or unsuccessful cleanroom result")
+            validate_cleanroom_provenance(nested, git_value("rev-parse", "HEAD"))
         except (OSError, ValueError) as error:
             nested = {"first_failure": str(error)}
             return_code = return_code or 1
