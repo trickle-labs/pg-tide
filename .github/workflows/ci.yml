@@ -138,6 +138,8 @@ jobs:
               assert review["approval"]["status"] in {"required", "approved"}
           print("release-evidence indexes: structurally valid")
           PY
+      - name: Test operator drill evidence validation
+        run: python3 scripts/test_drill_evidence.py
 
   operational-contract:
     name: Operational budget and benchmark contract

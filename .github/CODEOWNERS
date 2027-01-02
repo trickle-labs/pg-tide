@@ -1,3 +1,5 @@
+# Ownership routing only; a CODEOWNERS match is not an independent review.
+# Merge and approval rules are documented in GOVERNANCE.md.
 # Current project and connector owner: see connectors.toml.
 * @grove
 
