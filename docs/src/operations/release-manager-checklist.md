@@ -2,6 +2,9 @@
 
 Use this checklist for the v0.51.0 candidate and future contract-freeze
 releases. Record links to the exact commit, artifact digests, and evidence.
+Routine PR integration follows [GOVERNANCE.md](../../../GOVERNANCE.md).
+Each of the five listed release-discipline approvals below remains an
+independent human review of the exact candidate commit and artifact digests.
 
 ## Contract and support
 

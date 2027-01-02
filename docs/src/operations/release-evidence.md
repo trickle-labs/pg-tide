@@ -14,6 +14,16 @@ change. Missing evidence, unavailable review, or an unresolved P0/P1 blocks
 release. Private security records may be referenced by status and owner
 without publishing sensitive details.
 
+An AI-assisted technical review can be linked as supporting evidence, but it
+cannot satisfy or populate an independent human approval. The named human
+reviewer must approve the exact candidate and artifact digests; release-manager
+approval remains a separate decision.
+CI's structural evidence checks do not establish reviewer identity or approval
+independence. The operator-drill regression check only rejects identical
+author and reviewer logins; the release manager verifies that the named
+reviewers are human, conflict-free, and reviewed the stated candidate before a
+ready claim.
+
 ## Pending versus ready
 
 Historical release records remain `pending` until their own evidence is
